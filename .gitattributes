@@ -1,3 +1,12 @@
 * text=auto eol=lf
+
 *.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
 *.pdf binary
+*.safetensors binary
+*.gguf binary
+
+uv.lock linguist-generated=true
+package-lock.json linguist-generated=true

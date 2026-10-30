@@ -1,0 +1,36 @@
+line-length = 100
+target-version = "py312"
+
+[lint]
+select = [
+    "E", "W",    # pycodestyle
+    "F",         # pyflakes
+    "I",         # isort
+    "N",         # pep8-naming
+    "UP",        # pyupgrade
+    "B",         # bugbear
+    "A",         # builtin shadowing
+    "C4",        # comprehensions
+    "DTZ",       # naive datetimes - timestamps in a job queue must be tz-aware
+    "ASYNC",     # blocking calls inside async functions - the codebase is async end to end
+    "T20",       # no print() in library code
+    "SIM",       # simplify
+    "PTH",       # use pathlib, not os.path
+    "RUF",
+]
+ignore = [
+    "E501",      # line length is handled by the formatter
+]
+
+[lint.per-file-ignores]
+# Tests may shadow builtins in fixtures and print diagnostics.
+# This glob already matches both `tests/` at the root and `packages/*/tests/`.
+"**/tests/**" = ["T20", "A002"]
+# Entry points print to stdout; library code under the same package must not.
+"worker/stepkit_worker/__main__.py" = ["T20"]
+
+[lint.isort]
+known-first-party = ["stepkit_core", "stepkit_api", "stepkit_worker"]
+
+[format]
+docstring-code-format = true

@@ -1,0 +1,137 @@
+[project]
+name = "stepkit"
+version = "0.1.0"
+description = "Turns flat-pack PDF assembly manuals into interactive step-by-step guides."
+readme = "README.md"
+requires-python = "==3.12.*"
+dependencies = [
+    "stepkit-core",
+    "stepkit-api",
+    "stepkit-worker",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "pytest-cov>=6.0",
+    "ruff>=0.8",
+    "mypy>=1.13",
+    "testcontainers[postgres]>=4.9",
+    "httpx>=0.28",
+    "poethepoet>=0.31",
+]
+
+# Ruff configuration lives in ruff.toml, not here. A standalone ruff.toml silently
+# takes precedence over [tool.ruff] in pyproject.toml, so keeping one home avoids a
+# second config that looks active and is not.
+
+[tool.uv]
+# The repository root is a virtual workspace: it owns the dev toolchain and the
+# member list, but is never itself built or published.
+package = false
+
+[tool.uv.workspace]
+members = ["packages/core", "apps/api", "worker"]
+
+[tool.uv.sources]
+stepkit-core = { workspace = true }
+stepkit-api = { workspace = true }
+stepkit-worker = { workspace = true }
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "packages/core/tests", "apps/api/tests", "worker/tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+# importlib mode avoids basename collisions once every workspace member has its own
+# tests/ directory without __init__.py files.
+addopts = "-q --strict-markers --strict-config --import-mode=importlib"
+# Error on ALL warnings, then exempt specific third-party noise. Scoping to
+# DeprecationWarning alone would miss two warnings that matter more here:
+# RuntimeWarning for un-awaited coroutines (likely under asyncio_mode=auto) and
+# FutureWarning from PyMuPDF's legacy `fitz` alias.
+# No exemptions. The one warning we hit (testcontainers.postgres is deprecated) was
+# fixed by importing testcontainers.community.postgres instead -- suppressing a warning
+# that names its own replacement is how a codebase accumulates silent debt. Add an
+# exemption here only with a comment naming what unblocks its removal.
+filterwarnings = ["error"]
+markers = [
+    "integration: requires a live Postgres container",
+    "gpu: requires CUDA hardware; skipped in CI",
+]
+
+[tool.coverage.run]
+source = ["packages/core/stepkit_core", "apps/api/stepkit_api", "worker/stepkit_worker"]
+branch = true
+
+[tool.coverage.report]
+# Deliberately 0 until P0-15, which raises it to 70. Coverage is collected by the
+# `cov` task rather than by `addopts`, to keep the local edit-test loop fast.
+fail_under = 0
+show_missing = true
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+# Surfaces overrides that have rotted; `strict` does not imply this.
+warn_unused_configs = true
+# Tests are checked too. Under D-008 structural typing is the only thing keeping a
+# fake aligned with the Protocol it claims to satisfy, and that is enforced at the
+# type-check boundary -- never at runtime. Excluding tests would disarm it exactly
+# where the fakes live.
+files = ["packages/core/stepkit_core", "apps/api/stepkit_api", "worker/stepkit_worker", "tests"]
+
+# No per-module overrides. `warn_unused_configs` above reports any that go stale,
+# so add one only alongside the import that actually needs it.
+
+# ---------------------------------------------------------------------------
+# Task runner. `make` is unavailable on Windows, and a task runner that only
+# works in CI is worse than none, so tasks live here and run through uv.
+#   uv run poe <task>        e.g.  uv run poe check
+# ---------------------------------------------------------------------------
+[tool.poe.tasks.lint]
+help = "Lint and verify formatting"
+sequence = [
+    { cmd = "ruff check ." },
+    { cmd = "ruff format --check ." },
+]
+
+[tool.poe.tasks.fmt]
+help = "Apply formatting and autofixable lint rules"
+sequence = [
+    { cmd = "ruff check --fix ." },
+    { cmd = "ruff format ." },
+]
+
+[tool.poe.tasks.types]
+help = "Type-check the core package in strict mode"
+cmd = "mypy"
+
+[tool.poe.tasks.test]
+help = "Run the full Python test suite"
+cmd = "pytest"
+
+[tool.poe.tasks.test-unit]
+help = "Run only tests that need no containers"
+cmd = "pytest -m 'not integration and not gpu'"
+
+[tool.poe.tasks.cov]
+help = "Run tests with coverage (not in addopts -- keeps the local loop fast)"
+cmd = "pytest --cov --cov-report=term-missing"
+
+[tool.poe.tasks.test-integration]
+help = "Run tests needing live Postgres (D-006: SQLite cannot model SKIP LOCKED)"
+cmd = "pytest -m integration"
+
+[tool.poe.tasks.check]
+help = "Everything CI runs for Python"
+sequence = ["lint", "types", "test"]
+
+[tool.poe.tasks.dev]
+help = "Bring up the full local stack"
+cmd = "docker compose -f infra/docker-compose.yml up -d --build"
+
+[tool.poe.tasks.dev-down]
+help = "Tear the local stack down, keeping data"
+cmd = "docker compose -f infra/docker-compose.yml down"
