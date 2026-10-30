@@ -1,0 +1,53 @@
+# Idea materials — intentionally excluded from the repo
+starting_point/
+
+# Agent working state — local only (ADRs get surfaced to docs/adr/ in Phase 5)
+.agent-tasks/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+htmlcov/
+.coverage
+coverage.xml
+
+# Node
+node_modules/
+.next/
+out/
+dist/
+*.tsbuildinfo
+.turbo/
+
+# Secrets — NEVER commit
+.env
+.env.*
+!.env.example
+
+# Local pipeline artifacts & corpus (large binaries)
+data/blobs/
+data/corpus/
+data/cache/
+*.pdf
+!tests/fixtures/**/*.pdf
+
+# Model weights
+models/
+*.safetensors
+*.gguf
+
+# Local infra
+.docker/
+pgdata/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
