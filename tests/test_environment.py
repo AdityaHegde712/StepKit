@@ -25,6 +25,44 @@ FRAMEWORKS_FORBIDDEN_IN_DOMAIN = frozenset(
     {"sqlalchemy", "fastapi", "alembic", "asyncpg", "starlette", "fitz", "pymupdf", "PIL"}
 )
 
+# The domain is also the innermost layer of `stepkit_core` itself: dependencies point
+# inward only, so it may import from `stepkit_core.domain` and nothing else under
+# `stepkit_core`. Checking only third-party roots would miss
+# `from stepkit_core.store import GuideRow`, which has `level == 0` and root
+# `"stepkit_core"` -- an absolute sibling import that smuggles SQLAlchemy in one hop.
+DOMAIN_PACKAGE = "stepkit_core.domain"
+CORE_PACKAGE = "stepkit_core"
+
+
+def _resolve_import(module_path: Path, domain_root: Path, node: ast.ImportFrom) -> str:
+    """Absolute module name for a `from ... import ...`, resolving relative levels.
+
+    A relative import is the other way past the guard: `from ..store import GuideRow`
+    inside `domain/` has `node.level == 2` and a module name of just `"store"`, so a
+    check that skipped relative imports would never see it.
+    """
+    if node.level == 0:
+        return node.module or ""
+    # Package containing this file, as dotted parts, e.g. ["stepkit_core", "domain"].
+    relative_parts = module_path.relative_to(domain_root).parts[:-1]
+    package_parts = [*DOMAIN_PACKAGE.split("."), *relative_parts]
+    # level 1 is the current package; each extra level walks one parent up.
+    base = package_parts[: len(package_parts) - (node.level - 1)]
+    return ".".join([*base, node.module] if node.module else base)
+
+
+def _offence(imported_name: str) -> str | None:
+    """Why this import is illegal in the domain layer, or None if it is fine."""
+    root = imported_name.split(".")[0]
+    if root in FRAMEWORKS_FORBIDDEN_IN_DOMAIN:
+        return "framework import"
+    if root != CORE_PACKAGE:
+        return None
+    parts = imported_name.split(".")
+    if len(parts) >= 2 and parts[1] != "domain":
+        return f"sibling-package import (dependencies point inward; {DOMAIN_PACKAGE} is innermost)"
+    return None
+
 
 def test_runs_on_python_312() -> None:
     """D-004: pinned to 3.12 because 3.13/3.14 still have ragged ML wheel coverage."""
@@ -60,6 +98,9 @@ def test_domain_layer_has_no_framework_imports() -> None:
 
     Static analysis has no ordering dependency, mutates no global state, and catches
     submodule imports that popping a top-level key would miss.
+
+    Covers both halves of P0-02 AC6: no framework imports, and no imports from sibling
+    packages such as `store/` or `adapters/`, whether written absolutely or relatively.
     """
     import stepkit_core.domain
 
@@ -72,16 +113,16 @@ def test_domain_layer_has_no_framework_imports() -> None:
             if isinstance(node, ast.Import):
                 imported = [alias.name for alias in node.names]
             elif isinstance(node, ast.ImportFrom):
-                # A relative import (level > 0) has no external root to check.
-                imported = [node.module or ""] if node.level == 0 else []
+                imported = [_resolve_import(path, domain_root, node)]
             else:
                 continue
             offenders += [
-                f"{path.relative_to(domain_root)}: {name}"
+                f"{path.relative_to(domain_root)}: {name} ({reason})"
                 for name in imported
-                if name.split(".")[0] in FRAMEWORKS_FORBIDDEN_IN_DOMAIN
+                if (reason := _offence(name)) is not None
             ]
 
     assert not offenders, (
-        f"Domain layer must not import frameworks (DECISIONS.md D-008). Found: {offenders}"
+        "Domain layer must import neither frameworks nor sibling packages "
+        f"(DECISIONS.md D-008, P0-02 AC6). Found: {offenders}"
     )

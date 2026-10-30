@@ -84,3 +84,22 @@ Cap entries at ~25 lines.
 + filterwarnings = ["error"]
 ```
 `pyproject.toml:48`
+
+---
+
+### B-004 — A declarative-validation test suite went green without ever proving a constraint  [phase 0 / task P0-02]
+
+| Field | Detail |
+| :--- | :--- |
+| **Symptom** | The first RED run of `test_domain.py` was a single collection-time `ImportError: cannot import name 'NOT_YET_ENRICHED'`. Writing the models in one pass would have taken the suite straight from that error to 50 passed. Not one of the 23 constraint assertions (`gt=0`, `ge=0.0/le=1.0`, corner ordering, `frozen`, `AwareDatetime`) would ever have been observed failing. |
+| **Root Cause** | With Pydantic, a validation rule is a keyword argument on the same line that declares the field, so the test and the production code are written in one motion and the gap between them never exists. The usual TDD safeguard — "the test fails, therefore it is wired to the behaviour" — is satisfied vacuously by an `ImportError`, which proves only that a name is absent. A real fault in this class is a one-character slip: `ge=0` instead of `gt=0` admits `ordinal=0`, `le=1.0` dropped admits a `BBox` off the page. Either is invisible to a suite that was never seen red for the right reason, and both would surface two tasks later as a corrupt crop or an off-by-one in the player. Same silent-green family as B-002 and B-003. |
+| **Fix** | Split the green step in two. First pass declared every model with field names and types only and **no constraints**, which produced a meaningful red: 23 failures, 27 passes, each failure naming the specific rule it wanted. Only then were the constraints added. The cheaper alternative — mutation-testing the finished models — was rejected for this task because it needs a tool in the dev group and a CI budget that Phase 0 does not have yet; the two-pass split costs one extra test run and buys the same evidence for the rules that exist today. |
+| **Generalizable Rule** | An `ImportError` is not a red test. When the constraint and the declaration are the same line of code, write the declaration without the constraint first, watch the constraint assertions fail, and only then add it. A test whose failure you have only inferred is a test you have not run. |
+| **What the rule still did not cover** | Written as stated, the rule covers *field* constraints and was then immediately violated one level up. `model_config = ConfigDict(extra="forbid", validate_assignment=True)` is also declarative config, and the suite only ever assigned a *valid* status: deleting `validate_assignment` left all 55 tests green. Caught at review, fixed by two assertions that assign a garbage status and an unknown attribute. The same hole existed in `BBox`'s rejection of `nan`/`inf`, which held only as a side effect of the `ge`/`le` pair -- `allow_inf_nan` defaults to `True`, so relaxing either bound would have let NaN through silently. **Model-level config is a constraint too, and config is exactly what nobody writes a failing test for.** A third instance appeared while proving the strengthened import guard: three of four probes were scored on exit status alone, and all three "failed" from an unrelated `SchemaError` in a mis-escaped regex, not from the guard. A red run must be read for its reason, not its exit code -- which is this entry's own rule applied to the verification step. |
+
+```diff
+- ordinal: int
++ # 1-based; 0 would be a silent off-by-one against every other ordinal in the domain.
++ ordinal: int = Field(gt=0)
+```
+`packages/core/stepkit_core/domain/step.py:28`

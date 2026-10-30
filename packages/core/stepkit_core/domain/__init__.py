@@ -5,9 +5,37 @@ library, and nothing else. `tests/test_environment.py` fails the build if SQLAlc
 or FastAPI ever leak in here, because the moment they do, every test that touches a
 domain model starts needing a database.
 
-Populated by task P0-02.
+The vocabulary, inner to outer:
+
+    GuideStatus, RegionKind   closed enums shared by every layer
+    BBox                      frozen value object, normalized page coordinates
+    Guide                     aggregate root; mutable working state
+    GuideVersion              immutable published snapshot a QR code resolves through
+    Page, Region, Step, Part  stage outputs, each fully replaced on re-run (D-007)
+
+Every model is identified by a UUID generated in the domain rather than by the
+database, so a retried stage can write the same rows it wrote before.
 """
 
 from __future__ import annotations
 
-__all__: list[str] = []
+from .bbox import BBox
+from .enums import GuideStatus, RegionKind
+from .guide import Guide, GuideVersion
+from .page import Page
+from .part import Part
+from .region import Region
+from .step import NOT_YET_ENRICHED, Step
+
+__all__ = [
+    "NOT_YET_ENRICHED",
+    "BBox",
+    "Guide",
+    "GuideStatus",
+    "GuideVersion",
+    "Page",
+    "Part",
+    "Region",
+    "RegionKind",
+    "Step",
+]
