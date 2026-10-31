@@ -31,6 +31,7 @@ from typing import Any
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from stepkit_core.store import queue as queue_module
 from stepkit_core.store import repositories as repositories_module
 from stepkit_core.store.models import Base
 
@@ -45,9 +46,35 @@ REPOSITORY_CLASSES = sorted(
     key=lambda cls: cls.__name__,
 )
 
+
+def _exported_classes(module: Any) -> list[type]:
+    """Classes a module puts in `__all__` and defines itself.
+
+    `store/queue.py` holds the caller's `AsyncSession` for exactly the same reason the
+    repositories do (D-015.5), so the same boundary claim applies to it. Discovered
+    through `__all__` rather than a second name suffix: the module's own statement of
+    what it exports is harder to get accidentally wrong than a naming convention.
+    """
+    return sorted(
+        (
+            obj
+            for name in module.__all__
+            if inspect.isclass(obj := getattr(module, name)) and obj.__module__ == module.__name__
+        ),
+        key=lambda cls: cls.__name__,
+    )
+
+
+QUEUE_CLASSES = _exported_classes(queue_module)
+
+#: Every `store/` class built with the caller's session. P0-05 joined this census.
+BOUNDARY_CLASSES = REPOSITORY_CLASSES + QUEUE_CLASSES
+
+SESSION_HOLDING_MODULES = [repositories_module, queue_module]
+
 PUBLIC_METHODS = [
     (cls, name, func)
-    for cls in REPOSITORY_CLASSES
+    for cls in BOUNDARY_CLASSES
     for name, func in sorted(vars(cls).items())
     if inspect.isfunction(func) and not name.startswith("_")
 ]
@@ -77,7 +104,8 @@ def _offence(annotation: Any) -> str | None:
 def test_at_least_one_repository_was_discovered() -> None:
     """B-006: a guard whose subject list is empty passes by vacuum, not by evidence."""
     assert REPOSITORY_CLASSES, "No *Repository classes found in stepkit_core.store.repositories"
-    assert PUBLIC_METHODS, "Repositories were found but expose no public methods"
+    assert QUEUE_CLASSES, "No class exported from stepkit_core.store.queue"
+    assert PUBLIC_METHODS, "Classes were found but expose no public methods"
 
 
 @pytest.mark.parametrize(
@@ -99,9 +127,7 @@ def test_public_method_signature_mentions_no_sqlalchemy_type(
     assert not offences, offences
 
 
-@pytest.mark.parametrize(
-    "cls", REPOSITORY_CLASSES, ids=[cls.__name__ for cls in REPOSITORY_CLASSES]
-)
+@pytest.mark.parametrize("cls", BOUNDARY_CLASSES, ids=[cls.__name__ for cls in BOUNDARY_CLASSES])
 def test_repository_is_constructed_with_the_caller_session(cls: type) -> None:
     """D-015.5, the positive half.
 
@@ -118,9 +144,7 @@ def test_repository_is_constructed_with_the_caller_session(cls: type) -> None:
     )
 
 
-@pytest.mark.parametrize(
-    "cls", REPOSITORY_CLASSES, ids=[cls.__name__ for cls in REPOSITORY_CLASSES]
-)
+@pytest.mark.parametrize("cls", BOUNDARY_CLASSES, ids=[cls.__name__ for cls in BOUNDARY_CLASSES])
 def test_repository_exposes_no_public_session_or_engine_attribute(cls: type) -> None:
     """The session held for D-015.5 is an implementation detail, not a public accessor.
 
@@ -133,12 +157,15 @@ def test_repository_exposes_no_public_session_or_engine_attribute(cls: type) -> 
     assert not leaky, f"{cls.__name__} exposes {leaky}"
 
 
-def test_repositories_module_exports_no_orm_rows() -> None:
+@pytest.mark.parametrize(
+    "module", SESSION_HOLDING_MODULES, ids=[m.__name__ for m in SESSION_HOLDING_MODULES]
+)
+def test_repositories_module_exports_no_orm_rows(module: Any) -> None:
     """`from stepkit_core.store.repositories import GuideRow` must not be possible.
 
     `__all__` is the module's public surface; re-exporting a row class there puts the ORM
     across the boundary without any method signature mentioning it.
     """
-    exported = [getattr(repositories_module, name) for name in repositories_module.__all__]
+    exported = [getattr(module, name) for name in module.__all__]
     offences = [reason for obj in exported for reason in [_offence(obj)] if reason is not None]
     assert not offences, offences

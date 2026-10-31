@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 from stepkit_core.domain import BBox, Guide, GuideStatus, Page, Part, Region, RegionKind, Step
 from stepkit_core.ports import JobState
 from stepkit_core.store.models import Base, GuideVersionRow, JobRow
+from stepkit_core.store.queue import PostgresJobQueue
 from stepkit_core.store.repositories import (
     GuideNotFoundError,
     GuideRepository,
@@ -458,21 +459,15 @@ async def test_a_statement_outside_an_explicit_transaction_raises(session: Async
 async def test_a_co_tenant_write_commits_with_the_repository_write(session: AsyncSession) -> None:
     """D-015.5, the positive half: one session, one transaction, both writes durable.
 
-    The raw INSERT stands in for `JobQueue.enqueue` (P0-05), which by D-015.5 is
-    constructed with this same session and emits onto this same open transaction. If this
-    test ever needs a second session to pass, the contract P0-06 AC5 relies on is gone.
+    The co-tenant is the real `JobQueue.enqueue` (P0-05), which by D-015.5 is constructed
+    with this same session and emits onto this same open transaction. It was a raw INSERT
+    stand-in until P0-05 landed. If this test ever needs a second session to pass, the
+    contract P0-06 AC5 relies on is gone.
     """
     guide = _guide()
     async with session.begin():
         await GuideRepository(session).create(guide)
-        await session.execute(
-            text(
-                "INSERT INTO jobs (id, guide_id, stage, state, attempts, created_at, "
-                "next_attempt_at) VALUES (:id, :guide_id, 'RASTERIZED', 'pending', 0, "
-                ":now, :now)"
-            ),
-            {"id": uuid.uuid4(), "guide_id": guide.id, "now": datetime.now(UTC)},
-        )
+        await PostgresJobQueue(session).enqueue(guide.id, GuideStatus.RASTERIZED)
 
     async with session.begin():
         assert await GuideRepository(session).get(guide.id) is not None
@@ -489,19 +484,14 @@ async def test_a_co_tenant_write_rolls_back_with_the_repository_write(
     be satisfied by the identity map rather than by what the database holds.
     """
     guide = _guide()
-    job_id = uuid.uuid4()
+    job_id: uuid.UUID | None = None
     with pytest.raises(RuntimeError, match="stage blew up"):
         async with session.begin():
             await GuideRepository(session).create(guide)
-            await session.execute(
-                text(
-                    "INSERT INTO jobs (id, guide_id, stage, state, attempts, created_at, "
-                    "next_attempt_at) VALUES (:id, :guide_id, 'RASTERIZED', 'pending', 0, "
-                    ":now, :now)"
-                ),
-                {"id": job_id, "guide_id": guide.id, "now": datetime.now(UTC)},
-            )
+            job = await PostgresJobQueue(session).enqueue(guide.id, GuideStatus.RASTERIZED)
+            job_id = job.id
             raise RuntimeError("stage blew up")
+    assert job_id is not None, "enqueue never ran, so the rollback below proves nothing"
 
     async def _counts(connection: AsyncConnection) -> tuple[int, int]:
         guides = await connection.execute(

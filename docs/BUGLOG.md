@@ -205,3 +205,48 @@ Cap entries at ~25 lines.
 +        result = await self._session.execute(select(GuideRow).where(GuideRow.id == guide_id))
 ```
 `packages/core/stepkit_core/store/repositories.py:231`
+
+---
+
+### B-010 — The AC2 negative control proved the wrong half of `FOR UPDATE SKIP LOCKED`  [phase 0 / task P0-05]
+
+| Field | Detail |
+| :--- | :--- |
+| **Symptom** | `test_four_concurrent_claimers_split_twenty_jobs_with_no_duplicates` shipped with the docstring claim *"dropping `SKIP LOCKED` from the claim query makes this fail"*. Running that probe — `skip_locked=True` → `skip_locked=False`, nothing else changed — gave `1 passed`. A bare `FOR UPDATE` split all 20 jobs across 4 claimers with zero duplicates. Only deleting `.with_for_update(...)` altogether produced a failure: `AssertionError: a job was claimed twice: 34 claims, 20 distinct`. |
+| **Root Cause** | D-006 names `SELECT ... FOR UPDATE SKIP LOCKED` as a single phrase, and the probe was derived from that phrase rather than from what each half does. Mutual exclusion is bought by `FOR UPDATE` alone: a claimer that blocks on a locked row is re-checked by Postgres's EvalPlanQual once the lock is released, sees `state` is no longer `pending`, filters the row and scans on to the next match — correct, merely serialised. `SKIP LOCKED` buys **liveness**, not correctness, and the 20-job test is structurally blind to liveness because every claim transaction in it commits immediately. The real worker does the opposite: it holds the claim transaction open for the whole stage (D-015.5), so without `SKIP LOCKED` one slow rasterize blocks every other worker's poll on the oldest claimed row. B-007 recurring one task later — the probe tested the author's model of the design instead of the design's claim. |
+| **Fix** | One negative control per half, because they fail in different ways and one assertion covering both would not say which broke. The 20-job test is now stated as the probe for the row lock, and its docstring says outright that it does *not* detect a missing `skip_locked`. A second test, `test_a_claimer_is_not_blocked_by_another_workers_open_claim`, holds one claim transaction open — which is what a running stage does — and asserts a second claimer still gets the *other* job inside a bounded wait. With `skip_locked=False` it fails with `TimeoutError`. Weakening to a single "concurrency works" probe was rejected: duplicate work and a stalled pool are different defects, and the pasted evidence for AC2 has to name which one it rules out. |
+| **Generalizable Rule** | A compound SQL clause is not one claim. When a feature is named by a phrase — `FOR UPDATE SKIP LOCKED`, `ON CONFLICT DO NOTHING`, `INSERT ... RETURNING` — write one probe per word and run each. A word whose removal breaks nothing is either unnecessary or is buying a property the test cannot observe; both answers are findings, and "it is in the ADR" is neither. |
+
+```diff
++    async with session_scope(factory) as holder, session_scope(factory) as poller:
++        async with holder.begin():
++            held = await PostgresJobQueue(holder).claim("worker-slow")
++            async with poller.begin():
++                other = await asyncio.wait_for(
++                    PostgresJobQueue(poller).claim("worker-fast"), timeout=BLOCKED_CLAIM_TIMEOUT
++                )
++    assert other.id != held.id
+```
+`packages/core/tests/test_queue_concurrency.py:288`
+
+---
+
+### B-011 — An exponential-backoff cap that `MAX_ATTEMPTS` had already made unreachable  [phase 0 / task P0-05]
+
+| Field | Detail |
+| :--- | :--- |
+| **Symptom** | In the first green run, 18 of 19 tests passed and `test_backoff_is_capped` failed: `assert datetime(2026, 1, 1, 12, 0, tzinfo=utc) == (datetime(2026, 1, 1, 12, 0, tzinfo=utc) + timedelta(seconds=300))`. The test saturated a job to `attempts=40` and expected `next_attempt_at == EPOCH + BACKOFF_CAP`; the job had gone to `DEAD` instead, which schedules nothing. No input reachable through `JobQueue` could make the capped branch return the cap. |
+| **Root Cause** | `BACKOFF_CAP = 5 minutes` and a `_MAX_BACKOFF_SHIFT` overflow guard were written from the general shape of exponential backoff rather than from this queue's own bounds. `fail` moves a job to `DEAD` at `attempts >= MAX_ATTEMPTS`, and `MAX_ATTEMPTS` is 3, so `_backoff_for` is only ever called with 1 and 2 — delays of 5s and 10s. The cap sat 30x above the largest value the function can produce, and the overflow guard above a shift that cannot exceed 1. Both read to the next maintainer as evidence that a long delay is possible here, which is the unverified-claim-embedded-in-code failure of B-005, and `_MAX_BACKOFF_SHIFT` would have been copied forward as precedent. Same family as B-009, one task later, but caught by a test this time instead of by review. |
+| **Fix** | Deleted both constants; `_backoff_for` is a plain doubling. The test was replaced rather than dropped: `test_the_retry_schedule_is_bounded_without_a_cap` asserts `_backoff_for(MAX_ATTEMPTS - 1) <= 1 minute` and fails with a message naming `store/queue.py`, so raising `MAX_ATTEMPTS` to the point a cap is actually needed is a red test rather than a retry scheduled past the end of the demo. Keeping the cap "for when `MAX_ATTEMPTS` grows" was rejected on B-009's rule — a guard no probe can turn red is indistinguishable from dead code — and it is a weaker protection than the assertion, which fires at the moment the bound changes rather than silently absorbing it. |
+| **Generalizable Rule** | B-009 extended: when a defence guards a *computed* value, write down the largest input the function can actually receive before writing the guard, and look for the constant in the same module that already bounds it. If another constant bounds it, the defence is dead — assert the relationship between the two constants instead, so the day the bound moves is the day a test fails. |
+
+```diff
+-BACKOFF_CAP: Final = timedelta(minutes=5)
+-_MAX_BACKOFF_SHIFT: Final = 32
+-
+ def _backoff_for(attempts: int) -> timedelta:
+-    delay = BACKOFF_BASE * 2 ** min(attempts - 1, _MAX_BACKOFF_SHIFT)
+-    return min(delay, BACKOFF_CAP)
++    return BACKOFF_BASE * 2 ** (attempts - 1)
+```
+`packages/core/stepkit_core/store/queue.py:106`
