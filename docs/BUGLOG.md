@@ -103,3 +103,68 @@ Cap entries at ~25 lines.
 + ordinal: int = Field(gt=0)
 ```
 `packages/core/stepkit_core/domain/step.py:28`
+
+---
+
+### B-005 — mypy's `files` list silently excluded the entire core test suite  [phase 0 / task P0-03]
+
+| Field | Detail |
+| :--- | :--- |
+| **Symptom** | `uv run poe check` reported `Success: no issues found in 22 source files` with a brand-new 450-line `packages/core/tests/test_ports.py` in the tree. Running `mypy packages/core/tests/test_ports.py` by hand immediately produced six errors, including three stale `# type: ignore` comments and an `Any` leaking out of a function annotated `-> bool`. Two more stale ignores were sitting unnoticed in `test_domain.py` from P0-02. |
+| **Root Cause** | `files = [..., "tests"]` is a list of **paths**, not a glob or a basename pattern. It matched the repository-root `tests/` directory and nothing else, so `packages/core/tests/` — where every model and port contract test lives — was never analysed. The config read as though it were covered, and a comment three lines above it stated the intent outright ("Tests are checked too... Excluding tests would disarm it exactly where the fakes live"). The design fault is that `pytest`'s `testpaths` in the same file *does* enumerate all four test directories, so the two tools disagreed about what the test suite is, and only one of them said so. Under D-008 structural typing is the only thing binding a fake to the Protocol it claims to satisfy, and that binding exists exclusively at the type-check boundary — so the hole was precisely under the tests that need it most. |
+| **Fix** | Enumerated every test directory in `files` explicitly and fixed the eight errors that surfaced. Enumeration beats the alternatives: `mypy .` would sweep `eval/`, `infra/` and `data/`, and dropping `files` so the pre-commit hook passes paths would make `uv run poe types` and CI check different sets — a second source of truth, which is the D-013 Makefile mistake wearing different clothes. The stale ignores were deleted rather than retargeted; removing a `# type: ignore` strengthens the check and weakens no assertion. |
+| **Generalizable Rule** | A tool's file selector is a claim about coverage, and an unverified claim is a guess. Read the *count* a checker prints, not its exit status: "no issues in 22 files" when you just added a file is a failure report. Where two tools in one config both name the project's test suite, assert that they name the same thing. |
+
+```diff
+- files = ["packages/core/stepkit_core", "apps/api/stepkit_api", "worker/stepkit_worker", "tests"]
++ files = [
++     "packages/core/stepkit_core",
++     ...
++     "tests",
++     "packages/core/tests",
++ ]
+```
+`pyproject.toml:86`
+
+---
+
+### B-006 — The AC4 guard test failed with somebody else's TypeError and looked like it was working  [phase 0 / task P0-03]
+
+| Field | Detail |
+| :--- | :--- |
+| **Symptom** | In the planned RED run, `test_no_port_module_defines_a_class_that_implements_a_port` failed for `blobstore.py` and `queue.py`. The reason was not its assertion: `TypeError: Instance and class checks can only be used with @runtime_checkable protocols`, raised from `typing.py` inside the list comprehension. Two of the 31 red results were therefore evidence of nothing. |
+| **Root Cause** | The test asks "does any class in `ports/` structurally satisfy a port?" by calling `issubclass(cls, proto)`. That question is only answerable for a `@runtime_checkable` Protocol; CPython raises for any other. So the test carried an unstated precondition on the very property a *different* test in the same file was asserting, and in the red state that precondition was false by construction — the whole point of the red state was that the decorators were absent. Scored by exit status the test looked like it had done its job both red and green, while in red it had never reached its own assertion and so had never exercised the AC4 detection at all. This is B-004's closing rule ("a red run must be read for its reason, not its exit code") recurring one task later, in the test written *because* of B-004. |
+| **Fix** | Made the precondition an explicit assertion at the top of the test, so an absent `@runtime_checkable` now fails with a sentence naming the missing decorator instead of a `typing` internals traceback. Wrapping the `issubclass` call in `try/except TypeError` was rejected outright: it converts the only unambiguous signal into a silent pass, which is the exact failure the test exists to prevent. The detection itself was then proven independently by planting `class LocalBlobStore` (caught: structural check, class census, and the module-level-function check) and `class SneakyStore(BaseModel)` (caught by the structural check alone, which is why that signal is kept separate from the census). |
+| **Generalizable Rule** | A guard test with an unstated precondition is two tests sharing one result. Assert the precondition in the test that depends on it, and never satisfy it with `except`. The corollary: every failure in a red run must be matched to the assertion you expected, by its message — a failure count is not a reading. |
+
+```diff
++     not_checkable = [
++         p.__name__ for p in ALL_PROTOCOLS if not getattr(p, "_is_runtime_protocol", False)
++     ]
++     assert not not_checkable, (
++         f"Cannot run the structural check: {not_checkable} are not @runtime_checkable."
++     )
+      namespace = vars(importlib.import_module(dotted))
+```
+`packages/core/tests/test_ports.py:432`
+
+---
+
+### B-007 — A guard was proven red by a probe drawn from the guard's own design  [phase 0 / task P0-03]
+
+| Field | Detail |
+| :--- | :--- |
+| **Symptom** | The AC4 "no runtime implementation in `ports/`" guard shipped with what looked like strong evidence: four independent signals, each proven red by planting a defect and reading the assertion text. Code review then found a hole none of the four covered — a `@property` or `@model_validator` on `BlobRef` or `JobRecord` is executable code in `ports/` and every signal passed it. Re-run with that plant and only the pre-fix signals enabled: `24 passed`. |
+| **Root Cause** | The task brief specified both the candidate signals ("every method body is `...`, no module-level non-Protocol class, no function with a real body") and the probe used to validate them ("make the test fail if someone later adds a concrete class, and prove that by temporarily adding one"). Design and probe therefore shared an author, so the probe could only exercise shapes the design already anticipated: a top-level class and a module-level function. The uncovered shape was a method *inside* a class the census deliberately permits — and signal 4 iterates `parse(path).body`, so a method nested in a class is invisible to it by construction, not by oversight. House style made the gap likely rather than theoretical: `domain/bbox.py:51` and `domain/step.py:35` both carry exactly that pattern, and `ports/__init__.py` meanwhile claimed the package forbids "any executable code at all" — a claim three of the four signals never tested. A red run proves a test is wired to *some* behaviour; it says nothing about the behaviours nobody thought to plant. |
+| **Fix** | Generalised signal 1 from "every function in a Protocol classdef" to "every function anywhere in the module" via `ast.walk`, which subsumes signal 4 for any body with real statements and closes the nested-method hole. Signal 4 was kept for the degenerate `def helper(): ...` that signal 1 passes. Re-proven with a plant the design did *not* anticipate — a `@property` on `BlobRef`, per the reviewer's instruction to use something other than another top-level class. Widening the class census to ban `BaseModel` outright was rejected: `BlobRef` and `JobRecord` must exist, and a rule that forbids the only legal classes is a rule that gets deleted. |
+| **Generalizable Rule** | Evidence is only as independent as its author. A probe written by whoever designed the guard tests the design's intent, not its coverage — so derive probes from the *claim* in the docstring ("no executable code at all"), not from the signals, and have someone who did not write the guard choose at least one. Corollary for AST guards: `module.body` and `ast.walk` are different claims, and nesting is the gap between them. |
+
+```diff
+- for node in ast.walk(parse(path))
+- if isinstance(node, ast.ClassDef) and is_protocol_classdef(node)
+- for fn in functions_in(node)
+- if not is_declaration_only(fn)
++ for fn in ast.walk(parse(path))
++ if isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef) and not is_declaration_only(fn)
+```
+`packages/core/tests/test_ports.py:526`

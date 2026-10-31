@@ -7,6 +7,7 @@ import uuid
 from pydantic import Field
 
 from ._base import DomainModel
+from .blob import BLOB_KEY_PATTERN
 
 
 class Page(DomainModel):
@@ -25,4 +26,7 @@ class Page(DomainModel):
     height_px: int = Field(gt=0)
     # Content-addressed key into the BlobStore (D-011). A plain string, not a BlobRef:
     # BlobRef is defined with the ports in P0-03 and the domain depends on nothing.
-    image_blob_key: str = Field(min_length=1)
+    # The *pattern* is shared, though (D-015.4) -- it is a `str` constant with no
+    # dependency, and the constraint belongs wherever the key is durable, not only on
+    # the handle that produced it.
+    image_blob_key: str = Field(pattern=BLOB_KEY_PATTERN)

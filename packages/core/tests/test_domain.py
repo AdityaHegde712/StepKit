@@ -16,6 +16,7 @@ import pytest
 from pydantic import BaseModel, ValidationError
 
 from stepkit_core.domain import (
+    BLOB_KEY_PATTERN,
     NOT_YET_ENRICHED,
     BBox,
     Guide,
@@ -38,6 +39,9 @@ GUIDE_ID = uuid.UUID("11111111-1111-4111-8111-111111111111")
 PAGE_ID = uuid.UUID("22222222-2222-4222-8222-222222222222")
 REGION_ID = uuid.UUID("33333333-3333-4333-8333-333333333333")
 FIXED_TIME = datetime(2026, 10, 30, 12, 0, tzinfo=UTC)
+# Blob keys are lowercase SHA-256 digests (D-015.4); "sha256:a" no longer validates.
+SOURCE_BLOB_KEY = "1" * 64
+PAGE_BLOB_KEY = "2" * 64
 
 
 def sample_models() -> dict[str, BaseModel]:
@@ -46,7 +50,7 @@ def sample_models() -> dict[str, BaseModel]:
         "Guide": Guide(
             id=GUIDE_ID,
             source_filename="billy.pdf",
-            source_blob_key="sha256:abc",
+            source_blob_key=SOURCE_BLOB_KEY,
             public_slug="k7xq2m9p",
             created_at=FIXED_TIME,
             updated_at=FIXED_TIME,
@@ -58,7 +62,7 @@ def sample_models() -> dict[str, BaseModel]:
             ordinal=1,
             width_px=1654,
             height_px=2339,
-            image_blob_key="sha256:def",
+            image_blob_key=PAGE_BLOB_KEY,
         ),
         "Region": Region(
             id=REGION_ID,
@@ -208,7 +212,7 @@ def test_bbox_is_frozen_and_hashable() -> None:
     """Crops are deduplicated and cached by value, so BBox must be usable as a key."""
     box = BBox(x0=0.1, y0=0.1, x1=0.5, y1=0.5)
     with pytest.raises(ValidationError):
-        box.x0 = 0.2  # type: ignore[misc]
+        box.x0 = 0.2
     assert len({box, BBox(x0=0.1, y0=0.1, x1=0.5, y1=0.5)}) == 1
 
 
@@ -242,7 +246,7 @@ def test_page_ordinal_rejects_zero_and_negatives(ordinal: int) -> None:
             ordinal=ordinal,
             width_px=10,
             height_px=10,
-            image_blob_key="sha256:a",
+            image_blob_key=SOURCE_BLOB_KEY,
         )
 
 
@@ -253,7 +257,7 @@ def test_page_pixel_dimensions_must_be_positive(dimension: str) -> None:
         "ordinal": 1,
         "width_px": 10,
         "height_px": 10,
-        "image_blob_key": "sha256:a",
+        "image_blob_key": SOURCE_BLOB_KEY,
         dimension: 0,
     }
     with pytest.raises(ValidationError):
@@ -306,7 +310,7 @@ def test_ids_are_generated_in_the_domain_not_by_the_database() -> None:
 
 
 def test_guide_timestamps_are_timezone_aware() -> None:
-    guide = Guide(source_filename="a.pdf", source_blob_key="sha256:a", public_slug="abc12345")
+    guide = Guide(source_filename="a.pdf", source_blob_key=SOURCE_BLOB_KEY, public_slug="abc12345")
     assert guide.created_at.tzinfo is not None
     assert guide.created_at.utcoffset() is not None
 
@@ -316,14 +320,14 @@ def test_naive_timestamps_are_rejected() -> None:
     with pytest.raises(ValidationError):
         Guide(
             source_filename="a.pdf",
-            source_blob_key="sha256:a",
+            source_blob_key=SOURCE_BLOB_KEY,
             public_slug="abc12345",
             created_at=datetime(2026, 10, 30, 12, 0),  # noqa: DTZ001
         )
 
 
 def test_guide_is_mutable_working_state() -> None:
-    guide = Guide(source_filename="a.pdf", source_blob_key="sha256:a", public_slug="abc12345")
+    guide = Guide(source_filename="a.pdf", source_blob_key=SOURCE_BLOB_KEY, public_slug="abc12345")
     guide.status = GuideStatus.RASTERIZED
     assert guide.status is GuideStatus.RASTERIZED
 
@@ -334,14 +338,14 @@ def test_guide_rejects_an_illegal_status_assigned_after_construction() -> None:
     Without this assertion the flag could be deleted and every other test would still
     pass -- declarative config whose failure nobody has observed, which is B-004 exactly.
     """
-    guide = Guide(source_filename="a.pdf", source_blob_key="sha256:a", public_slug="abc12345")
+    guide = Guide(source_filename="a.pdf", source_blob_key=SOURCE_BLOB_KEY, public_slug="abc12345")
     with pytest.raises(ValidationError):
         guide.status = "GARBAGE"  # type: ignore[assignment]
 
 
 def test_guide_rejects_an_unknown_attribute_assigned_after_construction() -> None:
     """`extra="forbid"` must hold post-construction too, not only at parse time."""
-    guide = Guide(source_filename="a.pdf", source_blob_key="sha256:a", public_slug="abc12345")
+    guide = Guide(source_filename="a.pdf", source_blob_key=SOURCE_BLOB_KEY, public_slug="abc12345")
     with pytest.raises(ValidationError):
         guide.smuggled = 1  # type: ignore[attr-defined]
 
@@ -356,14 +360,45 @@ def test_public_slug_rejects_values_unsafe_in_a_public_route(slug: str) -> None:
     handle it and a charset check repeated three times is a charset check enforced twice.
     """
     with pytest.raises(ValidationError):
-        Guide(source_filename="a.pdf", source_blob_key="sha256:a", public_slug=slug)
+        Guide(source_filename="a.pdf", source_blob_key=SOURCE_BLOB_KEY, public_slug=slug)
 
 
 @pytest.mark.parametrize("filename", ["../evil.pdf", "dir/a.pdf", "a\\b.pdf", "   ", ""])
 def test_source_filename_rejects_path_separators_and_blanks(filename: str) -> None:
     """Arrives verbatim from an uploaded multipart part; it is a label, never a path."""
     with pytest.raises(ValidationError):
-        Guide(source_filename=filename, source_blob_key="sha256:a", public_slug="abc12345")
+        Guide(source_filename=filename, source_blob_key=SOURCE_BLOB_KEY, public_slug="abc12345")
+
+
+@pytest.mark.parametrize(
+    "bad_key",
+    ["", "sha256:abc", "../../etc/passwd", "pages/3.png", "A" * 64, "0" * 63, "z" * 64],
+)
+def test_source_blob_key_must_be_a_content_address(bad_key: str) -> None:
+    """D-011/D-015.4. The durable copy of the key carries the constraint too.
+
+    `BlobRef` validating the key is not enough: the ref is ephemeral and this field
+    is what persists and what `LocalBlobStore` joins to a filesystem path in P0-07.
+    A key that reaches the row unvalidated is a path-traversal surface.
+    """
+    with pytest.raises(ValidationError):
+        Guide(source_filename="a.pdf", source_blob_key=bad_key, public_slug="abc12345")
+
+
+@pytest.mark.parametrize(
+    "bad_key", ["", "sha256:abc", "../../etc/passwd", "A" * 64, "0" * 63, "z" * 64]
+)
+def test_image_blob_key_must_be_a_content_address(bad_key: str) -> None:
+    with pytest.raises(ValidationError):
+        Page(guide_id=GUIDE_ID, ordinal=1, width_px=10, height_px=10, image_blob_key=bad_key)
+
+
+def test_blob_key_pattern_is_shared_rather_than_re_spelled() -> None:
+    """One pattern, three fields. Two copies drift and only one of them is tested."""
+    for model, field in ((Guide, "source_blob_key"), (Page, "image_blob_key")):
+        metadata = model.model_fields[field].metadata
+        patterns = [getattr(m, "pattern", None) for m in metadata]
+        assert BLOB_KEY_PATTERN in patterns, f"{model.__name__}.{field} does not use the constant"
 
 
 def test_last_error_is_length_bounded() -> None:
@@ -371,7 +406,7 @@ def test_last_error_is_length_bounded() -> None:
     with pytest.raises(ValidationError):
         Guide(
             source_filename="a.pdf",
-            source_blob_key="sha256:a",
+            source_blob_key=SOURCE_BLOB_KEY,
             public_slug="abc12345",
             last_error="x" * 2001,
         )
@@ -387,7 +422,7 @@ def test_non_utc_offsets_survive_json_round_trip_byte_for_byte() -> None:
     offset = timezone(timedelta(hours=5, minutes=30))
     guide = Guide(
         source_filename="a.pdf",
-        source_blob_key="sha256:a",
+        source_blob_key=SOURCE_BLOB_KEY,
         public_slug="abc12345",
         created_at=datetime(2026, 10, 30, 12, 0, tzinfo=offset),
         updated_at=datetime(2026, 10, 30, 12, 0, tzinfo=offset),
@@ -398,7 +433,7 @@ def test_non_utc_offsets_survive_json_round_trip_byte_for_byte() -> None:
 
 
 def test_guide_starts_in_received() -> None:
-    guide = Guide(source_filename="a.pdf", source_blob_key="sha256:a", public_slug="abc12345")
+    guide = Guide(source_filename="a.pdf", source_blob_key=SOURCE_BLOB_KEY, public_slug="abc12345")
     assert guide.status is GuideStatus.RECEIVED
 
 
@@ -406,7 +441,7 @@ def test_guide_version_is_immutable() -> None:
     """An already-printed QR resolves through a version; it may never be edited in place."""
     version = GuideVersion(guide_id=GUIDE_ID, version_number=1)
     with pytest.raises(ValidationError):
-        version.version_number = 2  # type: ignore[misc]
+        version.version_number = 2
 
 
 @pytest.mark.parametrize("version_number", [0, -1])

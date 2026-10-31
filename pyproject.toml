@@ -80,7 +80,16 @@ warn_unused_configs = true
 # fake aligned with the Protocol it claims to satisfy, and that is enforced at the
 # type-check boundary -- never at runtime. Excluding tests would disarm it exactly
 # where the fakes live.
-files = ["packages/core/stepkit_core", "apps/api/stepkit_api", "worker/stepkit_worker", "tests"]
+# Every tests/ directory is listed explicitly. "tests" alone is the repository-root
+# suite only -- it does not glob, so `packages/core/tests` went unchecked while this
+# comment claimed otherwise. See docs/BUGLOG.md B-005.
+files = [
+    "packages/core/stepkit_core",
+    "apps/api/stepkit_api",
+    "worker/stepkit_worker",
+    "tests",
+    "packages/core/tests",
+]
 
 # No per-module overrides. `warn_unused_configs` above reports any that go stale,
 # so add one only alongside the import that actually needs it.

@@ -8,6 +8,7 @@ domain model starts needing a database.
 The vocabulary, inner to outer:
 
     GuideStatus, RegionKind   closed enums shared by every layer
+    BLOB_KEY_PATTERN          the shape of a stored blob key (D-011, D-015.4)
     BBox                      frozen value object, normalized page coordinates
     Guide                     aggregate root; mutable working state
     GuideVersion              immutable published snapshot a QR code resolves through
@@ -20,6 +21,7 @@ database, so a retried stage can write the same rows it wrote before.
 from __future__ import annotations
 
 from .bbox import BBox
+from .blob import BLOB_KEY_PATTERN
 from .enums import GuideStatus, RegionKind
 from .guide import Guide, GuideVersion
 from .page import Page
@@ -28,6 +30,7 @@ from .region import Region
 from .step import NOT_YET_ENRICHED, Step
 
 __all__ = [
+    "BLOB_KEY_PATTERN",
     "NOT_YET_ENRICHED",
     "BBox",
     "Guide",

@@ -8,6 +8,7 @@ from pydantic import AwareDatetime, ConfigDict, Field, field_validator
 
 from ._base import DomainModel
 from ._time import utc_now
+from .blob import BLOB_KEY_PATTERN
 from .enums import GuideStatus
 
 # Lowercase alphanumerics only. Not an entropy policy -- P0-14 owns how many bits the
@@ -37,7 +38,10 @@ class Guide(DomainModel):
     # than a second row (D-007 idempotency per `(guide_id, stage)`).
     id: uuid.UUID = Field(default_factory=uuid.uuid4)
     source_filename: str = Field(min_length=1, max_length=255)
-    source_blob_key: str = Field(min_length=1)
+    # Content-addressed (D-011/D-015.4). Constrained here and not only on the
+    # ephemeral `ports.BlobRef`, because this is the copy that persists and the
+    # one `LocalBlobStore` joins to a filesystem path in P0-07.
+    source_blob_key: str = Field(pattern=BLOB_KEY_PATTERN)
     public_slug: str = Field(pattern=PUBLIC_SLUG_PATTERN)
     status: GuideStatus = GuideStatus.RECEIVED
     # Set when a stage raises; cleared on the next successful transition. Bounded
