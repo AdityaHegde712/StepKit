@@ -250,3 +250,22 @@ Cap entries at ~25 lines.
 +    return BACKOFF_BASE * 2 ** (attempts - 1)
 ```
 `packages/core/stepkit_core/store/queue.py:106`
+
+---
+
+### B-012 — A test that proved a table was immutable by mutating it  [phase 0 / task P0-06]
+
+| Field | Detail |
+| :--- | :--- |
+| **Symptom** | The first red run of `test_pipeline.py` gave `39 failed`, and 30 of them were tests of transitions that are plainly legal: `IllegalTransition: RECEIVED -> RASTERIZED`, repeated through every integration test in the file. Running any one of them alone passed. `test_every_legal_pair_is_permitted[RECEIVED-RASTERIZED]` failed on a pair that `LEGAL_PAIRS` — computed from the same table, in the same process — had just classified as legal. |
+| **Root Cause** | `test_legal_transitions_is_a_frozen_mapping_of_frozen_sets` asserted immutability by attempting the write: `with pytest.raises(TypeError): LEGAL_TRANSITIONS[RECEIVED] = frozenset()`. On the naive first pass the table was a plain `dict`, so the write did not raise — it **succeeded**, emptying `RECEIVED`'s row. The probe did not merely fail to detect the defect, it *caused* a second one, and because a module constant is process-global the damage reached every test that imported it afterwards. The test was therefore both the detector and the mutation it was detecting, and its own failure was the quietest line in a 1061-line log. Same family as B-008: one defect masking a crowd of assertions that never got to run, except here the mask was manufactured by the test suite itself. |
+| **Fix** | Assert by type (`not isinstance(LEGAL_TRANSITIONS, MutableMapping)`), which is the actual claim and cannot alter the subject; the implementation wraps both tables in `MappingProxyType`, so the assertion fails the moment either goes back to a bare `dict`. Keeping the mutating probe with a save/restore around it was rejected: restoring hides the failure mode in fixture bookkeeping that the next person deletes, and a probe that needs a cleanup to be safe is one `pytest.raises` away from poisoning the run again. |
+| **Generalizable Rule** | A probe for immutability must not be the thing that breaks it, and more generally: when a test's failure path would *write* to shared process state — a module constant, a class attribute, an `environ` key — assert the property, do not attempt the violation. Corollary for reading a red run: a cluster of failures that all name the same shared value is a cascade, not a result. Find the one test that wrote to it before counting anything. |
+
+```diff
+-    with pytest.raises(TypeError):
+-        LEGAL_TRANSITIONS[GuideStatus.RECEIVED] = frozenset()  # type: ignore[index]
++    assert not isinstance(LEGAL_TRANSITIONS, MutableMapping), type(LEGAL_TRANSITIONS)
++    assert not isinstance(STAGE_SUCCESSOR, MutableMapping), type(STAGE_SUCCESSOR)
+```
+`packages/core/tests/test_pipeline.py:159`

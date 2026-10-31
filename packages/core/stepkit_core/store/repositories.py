@@ -38,7 +38,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from typing import Final
 
-from sqlalchemy import Delete, delete, select
+from sqlalchemy import Delete, delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from stepkit_core.clock import utc_now
@@ -307,7 +307,30 @@ class StageOutputRepository:
 
         for statement in _delete_for(stage, guide_id):
             await self._session.execute(statement)
+        if stage is GuideStatus.ENRICHED:
+            # ENRICHED's output is split (P0-06 AC4a, D-017): it writes `parts` rows *and*
+            # `steps.instruction_text`, and steps belong to SEGMENTED, so deleting
+            # `STAGE_OUTPUT_ROWS[ENRICHED]` only replaces half of what this stage wrote.
+            # The reset lives here rather than in the runner because this method's whole
+            # contract is "everything `stage` wrote"; a second caller -- P0-09, a backfill
+            # script -- would otherwise skip it and silently produce a guide that is half
+            # one enrichment run and half another.
+            await self.clear_instruction_text(guide_id)
         self._session.add_all([_output_to_row(row) for row in rows])
+        await self._session.flush()
+
+    async def clear_instruction_text(self, guide_id: uuid.UUID) -> None:
+        """Return every step of `guide_id` to "no enricher has run" (D-014.4).
+
+        `None` rather than `""`: the domain distinguishes "not enriched" from "enriched to
+        nothing", and collapsing them would make an un-rerun guide indistinguishable from
+        a broken model (`domain/step.py`). A narrow UPDATE and not a delete-and-reinsert,
+        because the step rows themselves are SEGMENTED's output and re-running ENRICHED
+        must touch nothing upstream (D-007).
+        """
+        await self._session.execute(
+            update(StepRow).where(StepRow.guide_id == guide_id).values(instruction_text=None)
+        )
         await self._session.flush()
 
     async def list_pages(self, guide_id: uuid.UUID) -> list[Page]:
