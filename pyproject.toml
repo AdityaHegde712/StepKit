@@ -91,8 +91,13 @@ files = [
     "packages/core/tests",
 ]
 
-# No per-module overrides. `warn_unused_configs` above reports any that go stale,
-# so add one only alongside the import that actually needs it.
+# One per-module override, added alongside the import that needs it (B-005's rule).
+# asyncpg ships no py.typed marker; the test fixtures use it directly to create and drop
+# the disposable databases, because it is the only Postgres driver in the dependency set
+# and adding a second one purely for type coverage would be a worse trade.
+[[tool.mypy.overrides]]
+module = ["asyncpg.*"]
+ignore_missing_imports = true
 
 # ---------------------------------------------------------------------------
 # Task runner. `make` is unavailable on Windows, and a task runner that only
@@ -132,6 +137,14 @@ cmd = "pytest --cov --cov-report=term-missing"
 [tool.poe.tasks.test-integration]
 help = "Run tests needing live Postgres (D-006: SQLite cannot model SKIP LOCKED)"
 cmd = "pytest -m integration"
+
+[tool.poe.tasks.migrate]
+help = "Apply all migrations to DATABASE_URL"
+cmd = "alembic upgrade head"
+
+[tool.poe.tasks.migrate-down]
+help = "Roll back one migration on DATABASE_URL"
+cmd = "alembic downgrade -1"
 
 [tool.poe.tasks.check]
 help = "Everything CI runs for Python"

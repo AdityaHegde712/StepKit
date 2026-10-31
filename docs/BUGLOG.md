@@ -168,3 +168,40 @@ Cap entries at ~25 lines.
 + if isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef) and not is_declaration_only(fn)
 ```
 `packages/core/tests/test_ports.py:526`
+
+---
+
+### B-008 — One schema defect crashed 13 integration tests before any of them reached an assertion  [phase 0 / task P0-04]
+
+| Field | Detail |
+| :--- | :--- |
+| **Symptom** | The planned RED run for P0-04 reported `48 failed, 36 passed`. Reading the failures rather than the count: 13 of them were the same `asyncpg.exceptions.DataError: invalid input for query argument $7 ... can't subtract offset-naive and offset-aware datetimes`, raised while *inserting the fixture guide*. Those 13 include the AC1 cascade test, the AC3 runtime boundary test, the AC4 scoping test and the AC6 unique-slug test. Not one of them executed its own assertion. |
+| **Root Cause** | Every database test in the file begins by inserting a `Guide`, so they all share one setup path, and the naive-first implementation's `DateTime()` (no `timezone=True`) made that path raise. A failure count cannot distinguish "the guard fired" from "the guard never ran", and here two thirds of the integration red was the latter. The structural cause is that an integration test has a long prologue -- schema, migration, fixture rows -- and any defect in the prologue masks every assertion behind it, which is strictly worse than the unit-test case B-004 and B-006 describe: there, one unstated precondition masked one test. Pass 1 deliberately contained *several* independent defects at once, which maximised the masking. |
+| **Fix** | Staged the verification instead of staging only the implementation. The declarative constraints were proven red by their own messages in `test_store_schema.py`, which needs no database and so has no prologue to crash. The behavioural guards were then each proven separately, after green, by planting one defect at a time and reading the assertion: unscoping the stage delete yields `assert 0 == 1 where 0 = len([])` in `test_stage_replacement_is_scoped_to_one_guide`; making `_row_to_guide` return the ORM row yields `call[1] is a declarative ORM row: <class '...GuideRow'>`. The faster alternative -- accepting "48 failed" as the red -- was rejected because it is exactly the evidence B-006 showed to be worthless, and the assertions it would have left unverified are the ones that encode D-007 and AC3. |
+| **Generalizable Rule** | Count the failures that reached an assertion, not the failures. For a suite whose tests share a setup prologue, put every assertion that can be made without the prologue in a file that has none, and prove the rest one planted defect at a time -- a red run with several simultaneous defects proves less than a red run with one. |
+
+```diff
+-    created_at: Mapped[datetime] = mapped_column(DateTime())
++    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+```
+`packages/core/stepkit_core/store/models.py:103`
+
+---
+
+### B-009 — A defence was added on reasoning alone, and no probe could make it fail  [phase 0 / task P0-04]
+
+| Field | Detail |
+| :--- | :--- |
+| **Symptom** | Every repository read was wrapped in `_fresh(...)`, adding `execution_options(populate_existing=True)`, to stop SQLAlchemy's identity map returning a stale row after a D-007 re-run rewrites the same primary keys. Removing it: `24 passed`. Replacing the ORM-entity deletes with Core-table deletes as well, so the session could not synchronise either: `24 passed`. The guard could not be made to fail. |
+| **Root Cause** | The hazard is real in general and unreachable in this design, and the two were not distinguished before writing code. SQLAlchemy's identity map holds weak references; these repositories convert every row to a domain model and drop the row, which is the AC3 boundary doing its job, so by the next read nothing holds a strong reference and the map is empty. The guard was therefore protecting against a state the boundary already makes unreachable. Left in, it would have read to the next maintainer as evidence that the hazard *is* live -- an unverified claim embedded in code, which is what B-005 is about -- and it would have been copied into P0-05's queue reads, where the queue genuinely does hold `JobRecord`s and the reasoning differs. |
+| **Fix** | Deleted `_fresh` and kept the test that would catch the hazard returning: `test_rerunning_a_stage_with_identical_ids_overwrites_the_previous_rows` writes the same `Step.id` twice with different text, reads in between to populate the map, and asserts the second value wins. Keeping the flag "just in case" was rejected on D-008 grounds -- it is machinery with no demonstrated user -- and because a guard whose removal changes no test is indistinguishable from dead code. The module docstring now records that the absence is a measurement, not an oversight, and names the test that enforces it. |
+| **Generalizable Rule** | Before keeping a defence, make it fail. If no probe derived from its own claim can turn it red, either the hazard is unreachable -- say why, in the place a reader will look -- or the defence does not work; both outcomes are worth more than the defence. A test that fails without the guard is the only thing that earns the guard a place in the file. |
+
+```diff
+-def _fresh[SelectT: Select[Any]](statement: SelectT) -> SelectT:
+-    return statement.execution_options(populate_existing=True)
+-
+-        result = await self._session.execute(_fresh(select(GuideRow)...))
++        result = await self._session.execute(select(GuideRow).where(GuideRow.id == guide_id))
+```
+`packages/core/stepkit_core/store/repositories.py:231`
