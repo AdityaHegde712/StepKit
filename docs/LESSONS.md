@@ -31,3 +31,25 @@ Entries are scored 1-5 on the proposal that was corrected: `5` Principal/Staff �
 | **Generalizable Rule** | When a spec says "generate", ask what the ground truth is. If you cannot name a correct answer to compare against, you are not building a feature — you are building an unfalsifiable claim. |
 
 **Decided in:** `.agent-tasks/DECISIONS.md` D-003.
+
+---
+
+### L-003 — I verified a sanitiser with the inputs it was built for  [my error, scored 2/5]
+
+| Field | Detail |
+| :--- | :--- |
+| **My Original Call** | P0-06 shipped `summarise_failure`, which redacts secrets out of an exception before it is written to `guides.last_error`. I did not take the implementer's word for it — I wrote my own probe, fed it a DSN with a password and a Windows absolute path nested through a cause chain, watched the credential, host and path all disappear, and reported the control verified. |
+| **Failure Mode** | Both of my inputs were the two forms the redactor's two regexes were written against. The M1 security sweep fed it the forms nobody had thought about, and I reproduced every one: `str()` on any SQLAlchemy `StatementError` appends `[SQL: ...]` and `[parameters: ...]`, so a CHECK violation on a stage insert publishes the live schema and the bound row values. A Pydantic `ValidationError` embeds `input_value=` verbatim, so a value lifted out of an attacker's PDF is reflected straight back. Control characters, CR/LF and ANSI escapes pass through untouched — into a field the worker logs, which is log-line forgery, and which an operator's terminal renders. A libpq keyword DSN (`password=hunter2`) and a UNC path both survive in full, because the regexes require a URL scheme and a drive letter. |
+| **Better Design** | Deny by default. A sanitiser must not be handed a string and asked to clean it; it must *construct* the string from fields it chose — exception type, a per-type message extractor, frame basenames — so an unknown exception class with a hostile `__str__` is quiet by default instead of leaking until somebody writes another regex. |
+| **Why It Wins** | Every one of the five leaks is the same structural bug: an allowlist problem solved with a denylist. A denylist sanitiser is only ever as good as the last input somebody imagined, and the next exception type is always unimagined. The trade accepted is less diagnostic detail in `last_error` — paid back by keeping the full chain on `__cause__` for local debugging. |
+| **Generalizable Rule** | A probe drawn from the implementation tests the implementation; only a probe drawn from the *threat* tests the control. Before trusting a sanitiser, name the inputs its author did not have in mind — and if you cannot name any, you are not qualified to sign it off yet. |
+
+```diff
+- # verified: DSN with password, Windows absolute path -> both redacted. Control verified.
++ # Those were the two shapes the two regexes were written for.
++ # Unverified and leaking: StatementError SQL + bound parameters, ValidationError
++ # input_value, C0/C1 controls, ANSI escapes, libpq keyword DSNs, UNC paths.
+```
+`packages/core/stepkit_core/pipeline/runner.py:126`
+
+**Related:** this is B-007 for the third time — a guard proven by an example drawn from the guard's own design. B-007 was my error too. The rule did not stick because I wrote it about *guards* and then applied it to a *sanitiser* without noticing they are the same shape.
