@@ -49,15 +49,26 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Final, cast
 
-from sqlalchemy import ColumnElement, CursorResult, Delete, Table, delete, select, update
+from sqlalchemy import ColumnElement, CursorResult, Delete, Table, delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from stepkit_core.clock import utc_now
-from stepkit_core.domain import BBox, Guide, GuideStatus, Page, Part, Region, Step
+from stepkit_core.domain import (
+    BBox,
+    Guide,
+    GuideDocument,
+    GuideStatus,
+    GuideVersion,
+    Page,
+    Part,
+    Region,
+    Step,
+)
 from stepkit_core.store.models import (
     STAGE_OUTPUT_ROWS,
     Base,
     GuideRow,
+    GuideVersionRow,
     PageRow,
     PartRow,
     RegionRow,
@@ -67,6 +78,7 @@ from stepkit_core.store.models import (
 __all__ = [
     "GuideNotFoundError",
     "GuideRepository",
+    "GuideVersionRepository",
     "RowPatch",
     "StageOutput",
     "StageOutputRepository",
@@ -210,6 +222,22 @@ def _output_to_row(output: StageRow) -> Base:
                 quantity=output.quantity,
                 identifier=output.identifier,
             )
+
+
+def _row_to_version(row: GuideVersionRow) -> GuideVersion:
+    """Validate the stored payload on the way out rather than trusting the column.
+
+    The JSONB went in through `GuideDocument` and comes back through it, so a payload
+    written by anything else -- a migration, a psql session, a future admin tool -- is
+    rejected here instead of reaching a player as a half-shaped object.
+    """
+    return GuideVersion(
+        id=row.id,
+        guide_id=row.guide_id,
+        version_number=row.version_number,
+        published_at=row.published_at,
+        document=GuideDocument.model_validate(row.document),
+    )
 
 
 def _row_to_page(row: PageRow) -> Page:
@@ -367,6 +395,89 @@ class GuideRepository:
             .limit(limit)
         )
         return [_row_to_guide(row) for row in result.scalars()]
+
+
+class GuideVersionRepository:
+    """Mints and reads immutable published snapshots (P0-09 AC5/AC6, PLAN.md 2.4 step 8).
+
+    **A version is written once and read forever.** There is no update method and no
+    delete, because the whole point of the row is that an already-printed QR code keeps
+    resolving to the same bytes. `GuideVersion` is frozen in the domain; the absence of a
+    writer here is the other half of that guarantee.
+
+    **The payload is stored, not recomputed.** `publish` writes the whole
+    `GuideDocument` into `guide_versions.document`, and `latest` reads it back out of
+    that column. Assembling it from live `Step` rows at read time would be smaller code
+    and would mean a D-007 re-run of SEGMENTED silently changed what an existing version
+    resolves to -- the one failure versioning exists to prevent (D-014.5).
+
+    Publishing does **not** move the guide's status. `PUBLISHED` is terminal in the
+    transition table (D-017.1) and re-publishing mints a version rather than advancing a
+    state machine, so a guide stays at `DRAFTED` and can be re-drafted afterwards.
+    """
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def publish(self, guide_id: uuid.UUID, document: GuideDocument) -> GuideVersion:
+        """Mint the next version of `guide_id` carrying `document`.
+
+        The number is `max + 1` for this guide, read in the caller's transaction. The
+        unique constraint on `(guide_id, version_number)` is what makes that safe rather
+        than a read-modify-write race: two concurrent publishes do not silently produce
+        two version 2s, one of them raises.
+
+        Flushed, not committed: the caller owns the transaction (D-015.5).
+        """
+        highest = (
+            await self._session.execute(
+                select(func.max(GuideVersionRow.version_number)).where(
+                    GuideVersionRow.guide_id == guide_id
+                )
+            )
+        ).scalar_one_or_none()
+        version = GuideVersion(
+            guide_id=guide_id,
+            version_number=(highest or 0) + 1,
+            document=document,
+        )
+        self._session.add(
+            GuideVersionRow(
+                id=version.id,
+                guide_id=version.guide_id,
+                version_number=version.version_number,
+                published_at=version.published_at,
+                # `mode="json"` so what lands in JSONB is the same rendering the player
+                # parses: UUIDs as strings, datetimes as ISO-8601. A Python-mode dump
+                # would put `uuid.UUID` objects in front of the JSON serializer and the
+                # column would hold a different shape than the document's own schema.
+                document=document.model_dump(mode="json"),
+            )
+        )
+        await self._session.flush()
+        return version
+
+    async def latest(self, guide_id: uuid.UUID) -> GuideVersion | None:
+        """The highest-numbered version of `guide_id`, or `None`. What `/g/{slug}` resolves to."""
+        result = await self._session.execute(
+            select(GuideVersionRow)
+            .where(GuideVersionRow.guide_id == guide_id)
+            .order_by(GuideVersionRow.version_number.desc())
+            .limit(1)
+        )
+        row = result.scalars().one_or_none()
+        return None if row is None else _row_to_version(row)
+
+    async def get(self, guide_id: uuid.UUID, version_number: int) -> GuideVersion | None:
+        """One specific version. What `/g/{slug}/v/{n}` resolves to (PLAN.md Phase 3)."""
+        result = await self._session.execute(
+            select(GuideVersionRow).where(
+                GuideVersionRow.guide_id == guide_id,
+                GuideVersionRow.version_number == version_number,
+            )
+        )
+        row = result.scalars().one_or_none()
+        return None if row is None else _row_to_version(row)
 
 
 class StageOutputRepository:

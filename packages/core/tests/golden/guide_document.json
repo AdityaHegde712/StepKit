@@ -1,0 +1,30 @@
+{
+  "guide_id": "11111111-1111-4111-8111-111111111111",
+  "public_slug": "k7xq2m9p",
+  "source_filename": "billy.pdf",
+  "created_at": "2026-10-30T12:00:00Z",
+  "steps": [
+    {
+      "ordinal": 1,
+      "instruction": null,
+      "image_urls": [
+        "/blobs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ]
+    },
+    {
+      "ordinal": 2,
+      "instruction": null,
+      "image_urls": [
+        "/blobs/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      ]
+    },
+    {
+      "ordinal": 3,
+      "instruction": null,
+      "image_urls": [
+        "/blobs/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      ]
+    }
+  ],
+  "parts": []
+}

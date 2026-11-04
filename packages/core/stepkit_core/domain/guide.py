@@ -9,13 +9,12 @@ from pydantic import AwareDatetime, ConfigDict, Field, field_validator
 from ._base import DomainModel
 from ._time import utc_now
 from .blob import BLOB_KEY_PATTERN
+from .document import GuideDocument
 from .enums import GuideStatus
 
-# Lowercase alphanumerics only. Not an entropy policy -- P0-14 owns how many bits the
-# slug carries -- but a charset contract, because this string is interpolated into the
-# public route `/g/{slug}` and burned into a printed QR code. `../..`, whitespace and
-# case variants are all excluded here so no consumer has to remember to exclude them.
-PUBLIC_SLUG_PATTERN = r"^[a-z0-9]{8,32}$"
+# Re-exported, not re-spelled: `store/models.py` and the schema tests import it from
+# here, and it lives in a leaf module so `document.py` can share it without a cycle.
+from .slug import PUBLIC_SLUG_PATTERN as PUBLIC_SLUG_PATTERN
 
 # A display label, never a path. Checked by `_filename_must_be_a_plain_label` rather
 # than a `pattern=`: the class would need an escaped backslash and a `\x00-\x1f` range,
@@ -81,11 +80,15 @@ class GuideVersion(DomainModel):
     specific one, so an already-printed QR code keeps working across re-publishes
     (PLAN.md 2.4 step 8).
 
-    `frozen=True` today protects only the version *pointer* -- these four fields. It
-    does not yet make the published content immutable: the rendered payload is still
-    assembled from live `Step` rows, which D-007 lets any stage replace. Until P0-09
-    captures a frozen `GuideDocument` on this model (P0-09 AC5/AC6), re-running
-    SEGMENTED can change what an existing version resolves to.
+    **`document` is what makes `frozen=True` mean something (P0-09 AC5, D-014.5).**
+    Until P0-09 this model was a version *pointer* -- four scalars -- so freezing it
+    guaranteed nothing about the published content: the payload was assembled from live
+    `Step` rows at read time, and D-007 lets any stage replace those. A re-run of
+    SEGMENTED therefore changed what an already-printed QR code resolved to, silently,
+    which is the one failure versioning exists to prevent. The payload is now captured
+    here, frozen all the way down -- `GuideDocument`, `DocumentStep` and `DocumentPart`
+    are each frozen and their collections are tuples, so there is no in-place mutation
+    left for `frozen=True` to miss.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -94,3 +97,6 @@ class GuideVersion(DomainModel):
     guide_id: uuid.UUID
     version_number: int = Field(gt=0)
     published_at: AwareDatetime = Field(default_factory=utc_now)
+    # Required, with no default. A default would let a caller mint a version carrying an
+    # empty document and reintroduce the pointer-only shape this field exists to end.
+    document: GuideDocument

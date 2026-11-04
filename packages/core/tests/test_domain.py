@@ -19,7 +19,10 @@ from stepkit_core.domain import (
     BLOB_KEY_PATTERN,
     NOT_YET_ENRICHED,
     BBox,
+    DocumentPart,
+    DocumentStep,
     Guide,
+    GuideDocument,
     GuideStatus,
     GuideVersion,
     Page,
@@ -44,6 +47,16 @@ SOURCE_BLOB_KEY = "1" * 64
 PAGE_BLOB_KEY = "2" * 64
 
 
+SAMPLE_DOCUMENT = GuideDocument(
+    guide_id=GUIDE_ID,
+    public_slug="k7xq2m9p",
+    source_filename="billy.pdf",
+    created_at=FIXED_TIME,
+    steps=(DocumentStep(ordinal=1, instruction=None, image_urls=("/blobs/" + "a" * 64,)),),
+    parts=(DocumentPart(name="15mm cam lock", quantity=8, identifier="100347"),),
+)
+
+
 def sample_models() -> dict[str, BaseModel]:
     return {
         "BBox": BBox(x0=0.1, y0=0.2, x1=0.8, y1=0.9),
@@ -55,7 +68,17 @@ def sample_models() -> dict[str, BaseModel]:
             created_at=FIXED_TIME,
             updated_at=FIXED_TIME,
         ),
-        "GuideVersion": GuideVersion(guide_id=GUIDE_ID, version_number=1, published_at=FIXED_TIME),
+        "DocumentPart": DocumentPart(name="15mm cam lock", quantity=8, identifier="100347"),
+        "DocumentStep": DocumentStep(
+            ordinal=1, instruction=None, image_urls=("/blobs/" + "a" * 64,)
+        ),
+        "GuideDocument": SAMPLE_DOCUMENT,
+        "GuideVersion": GuideVersion(
+            guide_id=GUIDE_ID,
+            version_number=1,
+            published_at=FIXED_TIME,
+            document=SAMPLE_DOCUMENT,
+        ),
         "Page": Page(
             id=PAGE_ID,
             guide_id=GUIDE_ID,
@@ -439,7 +462,7 @@ def test_guide_starts_in_received() -> None:
 
 def test_guide_version_is_immutable() -> None:
     """An already-printed QR resolves through a version; it may never be edited in place."""
-    version = GuideVersion(guide_id=GUIDE_ID, version_number=1)
+    version = GuideVersion(guide_id=GUIDE_ID, version_number=1, document=SAMPLE_DOCUMENT)
     with pytest.raises(ValidationError):
         version.version_number = 2
 
@@ -447,4 +470,4 @@ def test_guide_version_is_immutable() -> None:
 @pytest.mark.parametrize("version_number", [0, -1])
 def test_guide_version_number_must_be_positive(version_number: int) -> None:
     with pytest.raises(ValidationError):
-        GuideVersion(guide_id=GUIDE_ID, version_number=version_number)
+        GuideVersion(guide_id=GUIDE_ID, version_number=version_number, document=SAMPLE_DOCUMENT)

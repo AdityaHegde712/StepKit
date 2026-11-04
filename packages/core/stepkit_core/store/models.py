@@ -23,7 +23,7 @@ import uuid
 from collections.abc import Mapping
 from datetime import datetime
 from types import MappingProxyType
-from typing import Final, cast
+from typing import Any, Final, cast
 
 from sqlalchemy import (
     CheckConstraint,
@@ -41,7 +41,7 @@ from sqlalchemy import (
     Uuid,
     text,
 )
-from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from stepkit_core.domain import BLOB_KEY_PATTERN, GuideStatus, RegionKind
@@ -120,16 +120,34 @@ class GuideRow(Base):
 
 
 class GuideVersionRow(Base):
+    """A published snapshot. The payload lives in the row, not in a join (P0-09 AC5).
+
+    `document` is the whole `GuideDocument` a QR code resolves to, stored as JSONB rather
+    than rebuilt from `steps` at read time. That is the point of the column and not a
+    denormalisation shortcut: under D-007 any stage may be re-run, so a version rendered
+    from live `Step` rows changes whenever SEGMENTED runs again -- which is exactly the
+    failure versioning exists to prevent, and it is silent. With the payload frozen here,
+    an already-printed QR code resolves to the same bytes forever.
+
+    JSONB and not TEXT, so the column can be queried and so a malformed payload is
+    rejected by the server rather than by whoever parses it next.
+    """
+
     __tablename__ = "guide_versions"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
     guide_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("guides.id", ondelete="CASCADE"))
     version_number: Mapped[int] = mapped_column(Integer)
     published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    document: Mapped[dict[str, Any]] = mapped_column(JSONB)
 
     __table_args__ = (
         UniqueConstraint("guide_id", "version_number", name="uq_guide_versions_guide_id_version"),
         CheckConstraint("version_number > 0", name="version_number_is_positive"),
+        # The domain's half of this is `GuideDocument` itself; this is the half that
+        # holds for a writer that never went through Pydantic (D-016.2). A JSON scalar
+        # or array satisfies `JSONB` perfectly and is not a document.
+        CheckConstraint("jsonb_typeof(document) = 'object'", name="document_is_an_object"),
     )
 
 

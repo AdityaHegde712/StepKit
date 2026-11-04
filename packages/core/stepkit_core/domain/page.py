@@ -9,6 +9,15 @@ from pydantic import Field
 from ._base import DomainModel
 from .blob import BLOB_KEY_PATTERN
 
+#: The media type of what `Page.image_blob_key` addresses. It lives in the domain and not
+#: beside the adapter that writes it because three layers need the same answer and only
+#: one of them may import `adapters/`: `adapters/ingest/pdf.py` stores the blob,
+#: `adapters/layout/passthrough.py` fetches it, and `pipeline/draft.py` builds the
+#: `BlobRef` whose URL the published document carries -- and `pipeline/` may not import
+#: `adapters/` (D-015). The value is inside `BlobRef`'s frozen hash (D-020.3), so a second
+#: literal anywhere is a second source of truth that misses the crop cache silently.
+PAGE_CONTENT_TYPE = "image/png"
+
 
 class Page(DomainModel):
     """Output of the RASTERIZED stage: one PDF page rendered to a stored image.

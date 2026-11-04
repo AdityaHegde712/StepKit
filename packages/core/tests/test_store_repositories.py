@@ -452,7 +452,13 @@ async def test_deleting_a_guide_cascades_to_every_child_table(session: AsyncSess
         )
         session.add(
             GuideVersionRow(
-                id=uuid.uuid4(), guide_id=guide.id, version_number=1, published_at=datetime.now(UTC)
+                id=uuid.uuid4(),
+                guide_id=guide.id,
+                version_number=1,
+                published_at=datetime.now(UTC),
+                # `document` is NOT NULL from 0002 on (P0-09 AC5); the shape only has to
+                # be a JSON object here, because this test is about the cascade.
+                document={"steps": []},
             )
         )
         session.add(

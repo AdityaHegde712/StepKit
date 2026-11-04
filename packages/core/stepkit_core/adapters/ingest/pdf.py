@@ -60,7 +60,9 @@ from typing import Final
 
 import pymupdf
 
-from stepkit_core.domain import Guide, Page
+# Re-exported below rather than re-spelled: `adapters/layout/passthrough.py` and
+# `pipeline/draft.py` both need it, and `pipeline/` may not import `adapters/`.
+from stepkit_core.domain import PAGE_CONTENT_TYPE, Guide, Page
 from stepkit_core.pipeline.runner import StageFn
 from stepkit_core.ports import BlobRef, BlobStore, Ingestor
 from stepkit_core.store.repositories import StageOutput, StageOutputRepository
@@ -81,7 +83,6 @@ __all__ = [
 #: See the module docstring. Changing this invalidates every stored page raster, so a
 #: change is a D-007 re-run of RASTERIZED for every guide, not a configuration tweak.
 RASTER_DPI: Final = 200
-PAGE_CONTENT_TYPE: Final = "image/png"
 SOURCE_CONTENT_TYPE: Final = "application/pdf"
 
 # ---------------------------------------------------------------- bounds (SEC1)
