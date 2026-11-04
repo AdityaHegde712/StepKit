@@ -32,6 +32,7 @@ from stepkit_core.adapters.blob import LocalBlobStore
 from stepkit_core.domain import BBox, Guide, GuideStatus, Page, Region, RegionKind, Step
 from stepkit_core.pipeline.draft import DraftInvalid, assemble_document, draft_stage, publish_guide
 from stepkit_core.pipeline.runner import StageFailed, StageFn, StageRunner
+from stepkit_core.pipeline.transitions import IllegalTransition
 from stepkit_core.ports import BlobStore
 from stepkit_core.store.repositories import (
     GuideRepository,
@@ -314,6 +315,52 @@ async def test_a_published_version_stores_the_document_in_its_own_row(
     assert stored["public_slug"] == guide.public_slug
     assert [step["ordinal"] for step in stored["steps"]] == [1, 2, 3]
     assert stored["steps"][0]["image_urls"]
+
+
+async def test_a_guide_that_is_not_drafted_cannot_be_published(
+    session: AsyncSession, blobs: BlobStore
+) -> None:
+    """The write side of the gate P0-10 AC4 only covers on the read side.
+
+    Publishing mints what a printed QR code resolves to (D-017.2), and nothing here
+    looked at the guide's status: a guide at `SEGMENTED`, `ENRICHED` or `FAILED` could be
+    published outright whenever its rows happened to assemble. `FAILED` is the one that
+    matters -- the pipeline has just declared those rows unrenderable, and a version
+    minted from them is permanent.
+
+    The rule is read off `LEGAL_TRANSITIONS` rather than spelled again here:
+    `DRAFTED -> PUBLISHED` is the one entry in the table, so `check_transition` already
+    says exactly "only a drafted guide may be published" and cannot drift from it.
+
+    Red if `publish_guide` stops checking the status: a version is minted from the rows
+    of a guide the pipeline failed on.
+    """
+    guide = await _create_guide(session, "draft0008")
+    await _drive_to_drafted(session, guide, blobs)
+
+    async def always_fails(guide_: Guide, outputs: StageOutputRepository) -> StageOutput:
+        raise DraftInvalid("the operator's draft attempt failed")
+
+    broken = StageRunner(session, {GuideStatus.DRAFTED: always_fails})
+    with pytest.raises(StageFailed):
+        await broken.run(guide.id, GuideStatus.DRAFTED)
+
+    async with session.begin():
+        failed = await GuideRepository(session).get(guide.id)
+    assert failed is not None and failed.status is GuideStatus.FAILED
+
+    with pytest.raises(IllegalTransition, match=r"FAILED -> PUBLISHED"):
+        async with session.begin():
+            await publish_guide(session, guide.id, blobs)
+
+    async with session.begin():
+        versions = (
+            await session.execute(
+                text("SELECT count(*) FROM guide_versions WHERE guide_id = :id"),
+                {"id": guide.id},
+            )
+        ).scalar_one()
+    assert versions == 0, "a failed guide was published anyway"
 
 
 async def test_publishing_does_not_move_the_guides_status(

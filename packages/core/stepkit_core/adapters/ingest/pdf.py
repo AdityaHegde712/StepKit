@@ -60,8 +60,10 @@ from typing import Final
 
 import pymupdf
 
-# Re-exported below rather than re-spelled: `adapters/layout/passthrough.py` and
-# `pipeline/draft.py` both need it, and `pipeline/` may not import `adapters/`.
+# Imported, never re-spelled: the literal lives in `domain/page.py` so the three layers
+# that need it share one (D-023.5). It is deliberately **not** re-exported here -- an
+# adapter that took it from this module would pull `pymupdf` and the D-022 ML closure in
+# with it, which is what `adapters/layout/passthrough.py` used to do.
 from stepkit_core.domain import PAGE_CONTENT_TYPE, Guide, Page
 from stepkit_core.pipeline.runner import StageFn
 from stepkit_core.ports import BlobRef, BlobStore, Ingestor
@@ -72,7 +74,6 @@ __all__ = [
     "MAX_PAGES",
     "MAX_PDF_BYTES",
     "MAX_PIXELS",
-    "PAGE_CONTENT_TYPE",
     "RASTER_DPI",
     "SOURCE_CONTENT_TYPE",
     "PdfIngestor",

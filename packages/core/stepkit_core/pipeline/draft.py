@@ -31,6 +31,13 @@ the *page* that produced no regions -- which is the case P0-08 deliberately left
 because it keeps a page with no regions as a step with empty `region_ids` rather than
 dropping it silently. A misnumbered guide names the ordinal. "This document is invalid"
 would be a message with no next action in it.
+
+**One rule here is about the pages rather than about the steps.** Everything the model
+checks, and most of what this module checks, is a property of the step list. A SEGMENTED
+output that covers pages 1 and 2 of 3 satisfies all of it -- contiguous ordinals, a
+picture on every step -- and publishes a manual with a page missing and nothing said. So
+the assembler also asserts the one relation that spans both lists: every page is shown
+by some step.
 """
 
 from __future__ import annotations
@@ -46,12 +53,14 @@ from stepkit_core.domain import (
     DocumentStep,
     Guide,
     GuideDocument,
+    GuideStatus,
     GuideVersion,
     Page,
     Region,
     Step,
 )
 from stepkit_core.pipeline.runner import StageFn
+from stepkit_core.pipeline.transitions import check_transition
 from stepkit_core.ports import BlobRef, BlobStore
 from stepkit_core.store.repositories import (
     GuideNotFoundError,
@@ -72,8 +81,12 @@ NO_REGIONS_MESSAGE = (
     "Pages with nothing detected on them: {pages}."
 )
 ORPHANED_REGIONS_MESSAGE = (
-    "Step {ordinal} has no image: the page areas it was built from are no longer part of "
-    "this guide. Re-run the layout and segmentation stages."
+    "Step {ordinal} is missing {missing} of the {total} page areas it was built from: "
+    "they are no longer part of this guide. Re-run the layout and segmentation stages."
+)
+UNSHOWN_PAGES_MESSAGE = (
+    "No step shows these pages: {pages}. Every page of the manual must appear somewhere "
+    "in the guide. Re-run the segmentation stage."
 )
 
 
@@ -113,26 +126,33 @@ def _first_validation_message(exc: ValidationError) -> str:
 
 def _image_urls(
     step: Step, regions: dict[uuid.UUID, Region], pages: dict[uuid.UUID, Page], blobs: BlobStore
-) -> tuple[str, ...]:
-    """The addresses of the pictures this step draws from, in the step's own order.
+) -> tuple[tuple[str, ...], tuple[uuid.UUID, ...]]:
+    """The addresses of the pictures this step draws from, and the ids that resolved to none.
 
     Deduplicated, because Phase 1 will put several regions of one page in one step and
     the player must not render the same raster twice. In Phase 0 a region covers a whole
     page, so this is the page image; Phase 1 replaces the page blob with a crop blob and
     nothing above this function changes.
+
+    **Every unresolved id is reported, not only the case where they all fail.** An id
+    that names no region -- or a region whose page is gone, which is D-019's cascade --
+    is a picture the step references and the player will not get. Skipping it silently
+    renders a step with fewer images than it was built from, which is a defect nothing
+    downstream can see; the caller refuses the step instead, which is what
+    `ORPHANED_REGIONS_MESSAGE` has always described.
     """
     urls: list[str] = []
+    unresolved: list[uuid.UUID] = []
     for region_id in step.region_ids:
         region = regions.get(region_id)
-        if region is None:
-            continue
-        page = pages.get(region.page_id)
+        page = pages.get(region.page_id) if region is not None else None
         if page is None:
+            unresolved.append(region_id)
             continue
         url = blobs.url(BlobRef(key=page.image_blob_key, content_type=PAGE_CONTENT_TYPE))
         if url not in urls:
             urls.append(url)
-    return tuple(urls)
+    return tuple(urls), tuple(unresolved)
 
 
 async def assemble_document(
@@ -170,15 +190,19 @@ async def assemble_document(
     # a document whose order depended on that would be wrong the first time any caller
     # built the list another way, and the order is what the player paginates through.
     for step in sorted(steps, key=lambda step: step.ordinal):
-        urls = _image_urls(step, region_by_id, page_by_id, blobs)
+        urls, unresolved = _image_urls(step, region_by_id, page_by_id, blobs)
+        if unresolved:
+            raise DraftInvalid(
+                ORPHANED_REGIONS_MESSAGE.format(
+                    ordinal=step.ordinal, missing=len(unresolved), total=len(step.region_ids)
+                )
+            )
         if not urls:
             raise DraftInvalid(
                 NO_REGIONS_MESSAGE.format(
                     ordinal=step.ordinal,
                     pages=", ".join(f"page {ordinal}" for ordinal in barren) or "none",
                 )
-                if not step.region_ids
-                else ORPHANED_REGIONS_MESSAGE.format(ordinal=step.ordinal)
             )
         document_steps.append(
             DocumentStep(
@@ -187,6 +211,28 @@ async def assemble_document(
                 instruction=step.instruction_text,
                 image_urls=urls,
             )
+        )
+
+    # Every rule above is a property of the *step list*. This one relates the steps back
+    # to the pages, which nothing else does and `GuideDocument` cannot: a SEGMENTED
+    # output covering pages 1 and 2 of 3 has contiguous ordinals and a picture on every
+    # step, so it passes everything else and publishes a manual with a page missing.
+    # It lives here and not on the model for D-023.3's reason -- the message names a page
+    # ordinal, and the document carries no pages.
+    shown = {
+        region_by_id[region_id].page_id
+        for step in steps
+        for region_id in step.region_ids
+        if region_id in region_by_id
+    }
+    unshown = [
+        page.ordinal
+        for page in sorted(pages, key=lambda page: page.ordinal)
+        if page.id not in shown
+    ]
+    if unshown:
+        raise DraftInvalid(
+            UNSHOWN_PAGES_MESSAGE.format(pages=", ".join(f"page {ordinal}" for ordinal in unshown))
         )
 
     try:
@@ -236,9 +282,16 @@ async def publish_guide(
     SEGMENTED changes the rows and cannot change what an already-printed QR code
     resolves to.
 
-    **The guide's status is not touched.** `PUBLISHED` is terminal in the transition
-    table and publishing mints a version rather than advancing a state machine (D-017.1),
-    so a published guide stays at `DRAFTED` and can be re-drafted and re-published.
+    **Only a drafted guide may be published, and the status is still not touched.**
+    `PUBLISHED` is terminal in the transition table and publishing mints a version rather
+    than advancing a state machine (D-017.1), so a published guide stays at `DRAFTED` and
+    can be re-drafted and re-published. The entry check is nevertheless read off that
+    same table: `DRAFTED -> PUBLISHED` is its only path into `PUBLISHED`, so
+    `check_transition` already states "only a drafted guide may be published" and a
+    second spelling here could drift from it. Without the check a guide at `SEGMENTED`,
+    `ENRICHED` or `FAILED` is publishable whenever its rows happen to assemble -- and a
+    version minted from rows the pipeline has just declared unrenderable is what a
+    printed QR code then resolves to, permanently.
 
     Joins the caller's transaction and does not commit, exactly as `enqueue_stage` does
     (D-015.5): an API handler that publishes and writes an audit row must be able to make
@@ -247,5 +300,6 @@ async def publish_guide(
     guide = await GuideRepository(session).get(guide_id)
     if guide is None:
         raise GuideNotFoundError(str(guide_id))
+    check_transition(guide.status, GuideStatus.PUBLISHED)
     document = await assemble_document(guide, StageOutputRepository(session), blobs)
     return await GuideVersionRepository(session).publish(guide_id, document)

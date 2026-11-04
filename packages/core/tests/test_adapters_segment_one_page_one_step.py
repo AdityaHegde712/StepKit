@@ -157,6 +157,34 @@ async def test_a_three_page_guide_yields_three_steps_with_ordinals_one_two_three
     assert [len(step.region_ids) for step in steps] == [1, 2, 1]
 
 
+async def test_a_page_with_no_regions_still_yields_a_step_with_no_region_ids() -> None:
+    """The P0-08 -> P0-09 seam, asserted here because nothing else asserts it.
+
+    `segment`'s docstring says a barren page keeps its step with an empty `region_ids`
+    rather than being dropped, and `pipeline/draft.py` is written against that promise:
+    its `NO_REGIONS_MESSAGE` names the page a step came from, and the message is only
+    reachable if the step exists. Every other test in this file gives every page a
+    region, so a segmenter that skipped barren pages left the whole suite green -- and
+    the guide would then be silently short a page, which is the failure the docstring
+    says this behaviour exists to prevent.
+
+    Red if `segment` skips pages with no regions: the count drops to 2 and the shape
+    becomes [1, 1].
+    """
+    guide_id = uuid.uuid4()
+    pages = pages_for(guide_id, 3)
+    regions = [full_page_region(pages[0]), full_page_region(pages[2])]
+
+    steps = await OnePageOneStepSegmenter().segment(pages, regions)
+
+    assert len(steps) == 3, f"three pages with regions on two of them produced {len(steps)} steps"
+    assert [step.ordinal for step in steps] == [1, 2, 3]
+    assert [len(step.region_ids) for step in steps] == [1, 0, 1], (
+        "the page with no regions lost its step; a guide whose step count silently "
+        "disagrees with its page count is the harder failure to notice"
+    )
+
+
 async def test_pages_given_out_of_order_still_yield_steps_in_page_order() -> None:
     """AC2's ordering claim, probed the only way it can be.
 

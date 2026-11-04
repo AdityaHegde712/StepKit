@@ -293,3 +293,51 @@ Cap entries at ~25 lines.
 +                raise UnprocessablePdf(CORRUPT_MESSAGE) from exc
 ```
 `packages/core/stepkit_core/adapters/ingest/pdf.py:260`
+
+---
+
+### B-014 — A published guide could be silently short a page  [phase 0 / task P0-09]
+
+| Field | Detail |
+| :--- | :--- |
+| **Symptom** | A three-page guide whose SEGMENTED output covered only pages 1 and 2 assembled, validated, drafted and published without a word. The missing page appears nowhere: the document has two correctly numbered steps, each with a picture, and `Guide.last_error` is `None`. Reproduced by `test_a_guide_whose_steps_leave_a_page_unshown_is_refused_and_names_the_page`, which before the fix reported `Failed: DID NOT RAISE DraftInvalid`. |
+| **Root Cause** | Every rule the draft path enforces is a property of the **step list** — gaps, duplicates, start-at-one, a step with no picture, a dangling region id, an empty guide — and the step list of a short guide is perfectly well formed. Nothing related the steps back to the **page list**, so the one fact that would expose the loss was never computed. `assemble_document` did read the pages, and even computed `barren`, the set of pages no region lies on — but used it only to *format* the message of a different refusal. The information was in hand and was not treated as a rule. The missing relation was invisible because the only segmenter is `OnePageOneStepSegmenter`, which produces exactly one step per page by construction, so in Phase 0 the two lists cannot disagree and no fixture made them. A Phase 1 segmenter that groups steps is where that stops being true, and it would have arrived with no probe to meet it. |
+| **Fix** | After the step loop and before the document is constructed, the assembler computes the set of page ids reachable through the steps' regions and raises `DraftInvalid` naming the **ordinals** of the pages nothing shows. It lives in the assembler and not on `GuideDocument` for D-023.3's reason: the message has to name a page, and the document deliberately carries no pages — a weaker copy on the model would mean the useless message is the one a reviewer sees. Asserting the count (`len(steps) == len(pages)`) was rejected: it is true for the Phase 0 segmenter by accident, false for every later one, and it cannot name which page went missing. |
+| **Generalizable Rule** | When validation is split across two collections, write down the rule that spans them before writing the rules inside each. A check that both lists are individually well formed says nothing about whether they agree, and the pair that cannot disagree *today* is the pair whose guard nobody writes. Corollary: a value computed only to interpolate into an error message is a rule that was noticed and then not enforced — the sign is a local used once, in a `format` call. |
+
+```diff
++    shown = {
++        region_by_id[region_id].page_id
++        for step in steps
++        for region_id in step.region_ids
++        if region_id in region_by_id
++    }
++    unshown = [page.ordinal for page in sorted(pages, ...) if page.id not in shown]
++    if unshown:
++        raise DraftInvalid(UNSHOWN_PAGES_MESSAGE.format(pages=...))
+```
+`packages/core/stepkit_core/pipeline/draft.py:222`
+
+---
+
+### B-015 — A partly orphaned step rendered fewer pictures than it referenced  [phase 0 / task P0-09]
+
+| Field | Detail |
+| :--- | :--- |
+| **Symptom** | A step whose `region_ids` are `[valid_id, orphaned_id]` assembled cleanly and produced a `DocumentStep` with one image URL instead of two. No refusal, no warning: the player shows a step missing half its illustration, and the published version freezes that. `ORPHANED_REGIONS_MESSAGE` — "the page areas it was built from are no longer part of this guide" — describes exactly this case and could never fire for it. |
+| **Root Cause** | `_image_urls` walked `region_ids`, `continue`d past anything that did not resolve to a region and a page, and returned the URLs it managed to build. The caller refused the step on `if not urls`, which is only true when **every** id fails. So the guard was written against the all-or-nothing shape and the partial shape fell through the same `continue` that was there to tolerate it. The existing probe replaced a step's whole `region_ids` with one orphan, which proves the all-dangling case and is silent about the other — the probe and the code shared the author's single mental model (B-007's class). Partial is in fact the likelier shape: a D-019 cascade re-runs an upstream stage and orphans *some* ids, and Phase 1 puts several regions in one step, so a step with one surviving region is what an operator's re-run produces. |
+| **Fix** | `_image_urls` now returns the URLs **and** the ids that resolved to nothing, and the caller refuses as soon as any id failed, naming how many of how many are gone. Dropping the dead id and rendering what survives was rejected outright: the step's region list is what the segmenter decided the step *is*, so a step rendered from a subset of it is a different step presented as the original, and the failure is invisible at every layer above. Counting URLs against `len(region_ids)` was rejected too — the URLs are deduplicated, so two regions on one page legitimately yield one URL and the count would raise on a healthy step. |
+| **Generalizable Rule** | A loop that `continue`s past a value it could not resolve has made a decision, and "all of them failed" is a different decision from "some of them did". When a guard fires on the empty result of such a loop, ask what the partial result means — and make the probe mixed, not uniform, because a fixture where every element fails cannot tell the two apart. |
+
+```diff
+-        if region is None:
+-            continue
+-        page = pages.get(region.page_id)
+-        if page is None:
+-            continue
++        page = pages.get(region.page_id) if region is not None else None
++        if page is None:
++            unresolved.append(region_id)
++            continue
+```
+`packages/core/stepkit_core/pipeline/draft.py:145`

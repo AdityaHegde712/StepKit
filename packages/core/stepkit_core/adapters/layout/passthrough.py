@@ -41,12 +41,13 @@ import asyncio
 from collections.abc import Sequence
 from typing import Final
 
-# PAGE_CONTENT_TYPE is imported rather than re-spelled: the stage that wrote the blob is
-# the only authority on what is in it, and a second literal here would be a second source
-# of truth that drifts silently -- `BlobRef` is frozen and hashable with `content_type`
-# inside its hash (D-020.3).
-from stepkit_core.adapters.ingest.pdf import PAGE_CONTENT_TYPE
-from stepkit_core.domain import BBox, Guide, Page, Region, RegionKind
+# PAGE_CONTENT_TYPE comes from the domain rather than from the adapter that writes the
+# blob: it is one literal shared by three layers (D-023.5), and a second spelling here
+# would be a second source of truth -- `BlobRef` is frozen and hashable with
+# `content_type` inside its hash (D-020.3). Taking it from `adapters/ingest/pdf.py`
+# instead, as this module first did, made `pymupdf` and the whole D-022 ML closure a
+# hard import dependency of a pure-CPU stage that never parses a PDF.
+from stepkit_core.domain import PAGE_CONTENT_TYPE, BBox, Guide, Page, Region, RegionKind
 from stepkit_core.pipeline.runner import StageFn
 from stepkit_core.ports import BlobRef, BlobStore, LayoutAnalyzer
 from stepkit_core.store.repositories import StageOutput, StageOutputRepository

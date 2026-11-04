@@ -23,6 +23,7 @@ from pydantic import ValidationError
 
 from stepkit_core.domain import (
     BBox,
+    DocumentPart,
     DocumentStep,
     Guide,
     GuideDocument,
@@ -46,6 +47,12 @@ PAGE_IDS = [uuid.UUID(f"22222222-2222-4222-8222-22222222220{n}") for n in range(
 REGION_IDS = [uuid.UUID(f"33333333-3333-4333-8333-33333333330{n}") for n in range(1, 4)]
 STEP_IDS = [uuid.UUID(f"44444444-4444-4444-8444-44444444440{n}") for n in range(1, 4)]
 FIXED_TIME = datetime(2026, 10, 30, 12, 0, tzinfo=UTC)
+# The *guide* is created with the same instant carrying a non-UTC offset, and that is
+# what makes the golden file carry the normalisation rather than merely be compatible
+# with it. With a UTC fixture, `astimezone(UTC)` is a no-op and the golden's bytes are
+# identical whether or not the validator exists -- so the claim that removing it turns
+# the golden red was untrue for exactly the reason the golden was written to catch.
+GUIDE_CREATED_AT = FIXED_TIME.astimezone(timezone(timedelta(hours=5, minutes=30)))
 
 SOURCE_KEY = "1" * 64
 PAGE_KEYS = ["a" * 64, "b" * 64, "c" * 64]
@@ -59,8 +66,8 @@ def guide_for() -> Guide:
         source_filename="billy.pdf",
         source_blob_key=SOURCE_KEY,
         public_slug="k7xq2m9p",
-        created_at=FIXED_TIME,
-        updated_at=FIXED_TIME,
+        created_at=GUIDE_CREATED_AT,
+        updated_at=GUIDE_CREATED_AT,
     )
 
 
@@ -280,7 +287,7 @@ async def test_the_instruction_is_carried_as_absent_rather_than_as_the_placehold
 # ordinal or page. "Invalid document" would be a message a reviewer cannot act on.
 
 
-def document_with(ordinals: list[int]) -> GuideDocument:
+def document_with(ordinals: list[int], parts: tuple[DocumentPart, ...] = ()) -> GuideDocument:
     return GuideDocument(
         guide_id=GUIDE_ID,
         public_slug="k7xq2m9p",
@@ -290,6 +297,7 @@ def document_with(ordinals: list[int]) -> GuideDocument:
             DocumentStep(ordinal=ordinal, instruction=None, image_urls=("/blobs/x",))
             for ordinal in ordinals
         ),
+        parts=parts,
     )
 
 
@@ -355,6 +363,51 @@ async def test_a_step_pointing_at_a_region_that_no_longer_exists_is_refused() ->
     steps = steps_for(pages, regions)
     orphan = uuid.UUID("55555555-5555-4555-8555-555555555555")
     steps[1] = steps[1].model_copy(update={"region_ids": [orphan]})
+    with pytest.raises(DraftInvalid, match=r"[Ss]tep 2"):
+        await assemble_document(guide_for(), repository_for(pages, regions, steps), store_for())
+
+
+async def test_a_guide_whose_steps_leave_a_page_unshown_is_refused_and_names_the_page() -> None:
+    """Every page must be reachable through some step, and nothing else checks that.
+
+    All of this module's other rules are properties of the *step list* -- gaps,
+    duplicates, start-at-one, a step with no picture, a dangling region id, an empty
+    guide. None of them relates the steps to the pages, so a SEGMENTED output covering
+    pages 1 and 2 of 3 validates, drafts and publishes with a page silently missing: the
+    step ordinals are a contiguous 1..2, every step has a picture, and the reviewer is
+    told nothing. A dropped page is the failure that looks most like a shorter manual.
+
+    The refusal lives in the assembler and not on `GuideDocument` for D-023.3's reason:
+    the message has to name a *page ordinal*, and the document carries no pages.
+
+    Red if the page-coverage check is removed from `assemble_document`.
+    """
+    pages = pages_for()
+    regions = regions_for(pages)
+    steps = steps_for(pages, regions)[:2]
+    with pytest.raises(DraftInvalid, match=r"page 3"):
+        await assemble_document(guide_for(), repository_for(pages, regions, steps), store_for())
+
+
+async def test_a_step_that_resolves_only_some_of_its_regions_is_refused() -> None:
+    """The partial case, which is the likelier shape and was the silent one.
+
+    The test above replaces a step's whole `region_ids` with one orphan, so the refusal
+    it proves is the all-dangling one. A D-019 cascade orphans *some* ids -- an upstream
+    re-run deletes the pages a few regions hung off -- and Phase 1 puts several regions
+    in one step, so `[valid, orphaned]` is the shape to expect. Skipping the unresolved
+    id leaves the step with one picture where it references two: the player renders a
+    step that is quietly missing half its illustration, and `ORPHANED_REGIONS_MESSAGE`
+    describes exactly that and never fires for it.
+
+    Red if `_image_urls` goes back to `continue`-ing past an unresolved id and the
+    refusal fires only when every id fails.
+    """
+    pages = pages_for()
+    regions = regions_for(pages)
+    steps = steps_for(pages, regions)
+    orphan = uuid.UUID("55555555-5555-4555-8555-555555555555")
+    steps[1] = steps[1].model_copy(update={"region_ids": [regions[1].id, orphan]})
     with pytest.raises(DraftInvalid, match=r"[Ss]tep 2"):
         await assemble_document(guide_for(), repository_for(pages, regions, steps), store_for())
 
@@ -426,12 +479,18 @@ async def test_the_assembled_document_matches_the_golden_file() -> None:
 
     What turns it red, concretely: renaming or reordering any field of `GuideDocument`,
     `DocumentStep` or `DocumentPart`; adding one; changing a UUID or datetime's
-    serialised form; dropping the UTC normalisation above. Proven by doing one -- see the
+    serialised form; dropping the UTC normalisation above -- which the guide fixture's
+    `+05:30` offset is there to make true, since `astimezone(UTC)` over a UTC fixture is
+    a no-op and the golden would be identical either way. Proven by doing one -- see the
     task report.
 
     The golden is compared as text, not as parsed JSON, because key order is part of the
     shape a client parses and a dict comparison is blind to it.
     """
+    assert guide_for().created_at.utcoffset() != timedelta(0), (
+        "the guide fixture must carry a non-UTC offset, or this golden cannot tell "
+        "whether the document normalises timestamps -- see GUIDE_CREATED_AT"
+    )
     document = await assemble_default()
     rendered = json.dumps(json.loads(document.model_dump_json()), indent=2, sort_keys=False) + "\n"
     assert rendered == GOLDEN.read_text(encoding="utf-8")
@@ -485,6 +544,16 @@ def test_the_steps_and_parts_collections_cannot_be_mutated_in_place() -> None:
         document.steps.append(document.steps[0])  # type: ignore[attr-defined]
     with pytest.raises(TypeError):
         document.steps[0].image_urls[0] = "/blobs/elsewhere"  # type: ignore[index]
+
+    # `parts` above is the field *default*, and pydantic does not validate defaults
+    # (`DomainModel` sets no `validate_default`), so that attribute is the literal `()`
+    # written in `document.py` whatever its annotation says: `parts: list[DocumentPart] =
+    # ()` passes the isinstance check untouched. D-023.2 says the guarantee is probed by
+    # trying to mutate, so the probe needs a document that actually carries a part.
+    with_part = document_with([1], parts=(DocumentPart(name="15mm cam lock", quantity=8),))
+    assert isinstance(with_part.parts, tuple)
+    with pytest.raises(AttributeError):
+        with_part.parts.append(with_part.parts[0])  # type: ignore[attr-defined]
 
 
 # --------------------------------------------------------------------------- D-018

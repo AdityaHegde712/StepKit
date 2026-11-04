@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import subprocess
+import sys
 import uuid
 from pathlib import Path
 from typing import Any, cast
@@ -262,6 +264,39 @@ async def test_the_layout_stage_analyses_pages_concurrently(tmp_path: Path) -> N
     )
 
     assert arrived == len(pages)
+
+
+# --------------------------------------------------------------------------- D-015
+
+
+def test_importing_the_layout_adapter_does_not_import_the_pdf_parser() -> None:
+    """This stage is pure CPU and reads no PDF, so nothing here may pull the parser in.
+
+    `PAGE_CONTENT_TYPE` lives in `domain/page.py` precisely so the three layers that need
+    it share one literal (D-023.5). Taking it from `adapters/ingest/pdf.py` instead made
+    `pymupdf` -- and with it the whole D-022 ML closure, `onnxruntime` and `numpy` -- a
+    hard import dependency of a module that never parses a byte, and tied the layout
+    stage to a stand-in written to be deleted.
+
+    Measured in a subprocess, because by the time this file is imported the suite has
+    already imported the ingest adapter and `sys.modules` cannot tell who asked.
+
+    Red if any module under `adapters/layout/` imports from `adapters/ingest/pdf.py`
+    again: the three names below come back, and the sentence prints them.
+    """
+    heavy = ("pymupdf", "onnxruntime", "numpy", "networkx")
+    program = (
+        "import sys; import stepkit_core.adapters.layout.passthrough; "
+        f"print(','.join(m for m in {heavy!r} if m in sys.modules))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", program], capture_output=True, text=True, check=True
+    )
+    pulled = result.stdout.strip()
+    assert pulled == "", (
+        f"importing the layout adapter also imported {pulled}; this stage parses no PDF "
+        "and must not drag the ingest adapter's dependency closure in (D-022, D-023.5)"
+    )
 
 
 # --------------------------------------------------------------------------- AC5
