@@ -7,8 +7,16 @@ already wrote (P0-09) and PUBLISHED is a human action, so neither is a swappable
 seam and neither is meant to be. Structural, not
 inheritance: an adapter satisfies a port by having the right methods, never by
 subclassing one. **Forbidden in this package:** plugin registries, config DSLs, ABCs
-with template-method hooks, `**kwargs` escape hatches -- and any executable code at
-all, including a `@property` or a validator on the two value objects below. `packages/core/tests/test_ports.py` enforces each of those mechanically.
+with template-method hooks, `**kwargs` escape hatches -- and any executable
+*definition*: every function and method body here, including a `@property` or a
+validator on the two value objects below, is exactly `...`; every class is a
+`Protocol`, a Pydantic model or a `StrEnum`; there are no module-level `def`s; and
+nothing defined here structurally satisfies a port. The four AC4 guards in
+`packages/core/tests/test_ports.py` enforce exactly that list mechanically. What they
+do not reach is a bare module-level *statement* with a side effect -- `_REGISTRY["png"]
+= "image/png"` after a plain assignment passes all four. That shape stays out by
+convention, not by test: it is nobody's accident, and a fifth signal was judged a worse
+trade than an honest docstring.
 
 Layering. `ports/` may import `domain/`; `domain/` may never import `ports/`. The two
 value objects this package adds, `BlobRef` and `JobRecord`, live here rather than in

@@ -1,8 +1,10 @@
 """Behavioural contract for the ports layer (task P0-03).
 
-`ports/` is the one package in the project that is allowed to contain no behaviour
-at all. Everything here is a declaration: a `typing.Protocol` naming a seam, or a
-frozen value object that crosses one. D-008 forbids the usual drift -- a registry,
+`ports/` is the one package in the project that defines no behaviour at all -- no
+function body, no method body, no class that does anything when you call it. The
+AC4 guards below hold it to that, and the comment above them states the one shape
+they do not reach. Everything here is a declaration: a `typing.Protocol` naming a
+seam, or a frozen value object that crosses one. D-008 forbids the usual drift -- a registry,
 an ABC with a half-implemented template method, a "convenience" base class -- and
 that drift is cheap to add and invisible in review, so it is asserted here instead.
 
@@ -512,13 +514,25 @@ def test_job_states_cover_the_queue_lifecycle() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC4 -- `ports/` contains no runtime implementation
+# AC4 -- `ports/` defines no runtime implementation
 #
 # Four independent signals, because any one of them alone is defeatable:
-#   1. every Protocol method body is exactly `...`
+#   1. every function body in the module is exactly `...`
 #   2. nothing in `ports/` structurally satisfies a port
 #   3. every class is a Protocol, a Pydantic value object, or an enum
 #   4. there are no module-level functions at all
+#
+# The boundary, stated so nobody reads more into a green run than is there: all four
+# are checks on *definitions* -- a `def`, a `class`, or a name bound by one. A bare
+# module-level statement with a side effect is outside every one of them:
+#
+#     _REGISTRY: dict[str, str] = {}
+#     _REGISTRY["png"] = "image/png"   # passes 1-4
+#
+# Deliberate. That shape is not a drift anyone arrives at by accident -- a registry
+# grows as a function or a class first, and those are covered -- so the package
+# docstring claims only what these four prove, rather than a fifth signal being added
+# to chase it.
 # ---------------------------------------------------------------------------
 
 
