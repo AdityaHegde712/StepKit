@@ -53,3 +53,28 @@ Entries are scored 1-5 on the proposal that was corrected: `5` Principal/Staff �
 `packages/core/stepkit_core/pipeline/runner.py:126`
 
 **Related:** this is B-007 for the third time — a guard proven by an example drawn from the guard's own design. B-007 was my error too. The rule did not stick because I wrote it about *guards* and then applied it to a *sanitiser* without noticing they are the same shape.
+
+### L-004 — A stage label where the problem was arity  [scored 2/5]
+| Field | Detail |
+| :--- | :--- |
+| **My Original Call** | Yours, at the M1 gate: let the runner own output replacement, and inject a stage-label flag into the output so the write path can dispatch on it. |
+| **Failure Mode** | C1 survives it unchanged. `OutputRepository.replace` already received `stage`; dispatching was never blocked. `ENRICHED` writes two things — `parts` rows and `steps.instruction_text` on rows `SEGMENTED` owns — and a flat `rows` sequence has one slot. The clear-before-insert still runs after the enricher wrote the text, still nulls it, and the stage still cannot reach `DRAFTED`. |
+| **Better Design** | A frozen `StageOutput(rows=(), patches=())` returned by every stage, handed whole to one transactional write (D-018). |
+| **Why It Wins** | It fixes the representation rather than the dispatch. Both fields default empty, so the seven single-output stages are untouched; a stage with only `patches` is an enrichment by its shape, so nothing branches on status to write correctly. The trade-off accepted: every stage signature changes. Cheap at M1 with zero stages written, expensive after P0-07/08/09. |
+| **Generalizable Rule** | When a call site cannot express what the caller produced, add the missing *slot*, not a flag describing what is already in the signature. |
+
+Prior art confirms the shape: the classic Unit of Work keeps two collections, new records
+and modified records, flushed in one transaction
+(<https://www.codeproject.com/Articles/581487/UNIT-of-Work-Design-Pattern>), and an
+aggregate root with new child rows plus updated existing rows is the canonical
+single-commit unit
+(<https://www.cleverence.com/articles/oracle-documentation/unit-of-work-basics-6382/>).
+
+```diff
+- rows = await stage_fn(guide, self._outputs)
+- if stage in STAGE_OUTPUT_ROWS:
+-     await self._outputs.replace(guide_id, stage, rows)
++ output = await stage_fn(guide)
++ await self._outputs.replace(guide_id, stage, output)
+```
+`packages/core/stepkit_core/pipeline/runner.py:247`
