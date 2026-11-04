@@ -30,10 +30,11 @@ dist/
 .env.*
 !.env.example
 
-# Local pipeline artifacts & corpus (large binaries)
-data/blobs/
-data/corpus/
-data/cache/
+# Local pipeline artifacts & corpus (large binaries).
+# `data/` in full, not its three known subdirectories: D-010 says the corpus never
+# enters the repository, and a rule that lists directories only covers the ones that
+# existed when it was written. Asserted by test_the_corpus_directory_is_ignored_in_full.
+data/
 *.pdf
 !tests/fixtures/**/*.pdf
 

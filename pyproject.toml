@@ -76,6 +76,13 @@ strict = true
 warn_unreachable = true
 # Surfaces overrides that have rotted; `strict` does not imply this.
 warn_unused_configs = true
+# PyMuPDF ships `py.typed` while leaving most of its public surface unannotated, so
+# every call into it is a `no-untyped-call` under strict mode. `untyped_calls_exclude`
+# is a global-only option (a per-module section is rejected: "Per-module sections should
+# only specify per-module flags"), so it is set here, named to the one library it
+# forgives. It exempts calling pymupdf's own functions and nothing else -- our code,
+# including the adapter that wraps it, stays fully strict.
+untyped_calls_exclude = ["pymupdf"]
 # Tests are checked too. Under D-008 structural typing is the only thing keeping a
 # fake aligned with the Protocol it claims to satisfy, and that is enforced at the
 # type-check boundary -- never at runtime. Excluding tests would disarm it exactly
