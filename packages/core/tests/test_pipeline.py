@@ -23,8 +23,8 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Mapping, MutableMapping, Sequence
-from datetime import UTC, datetime
+from collections.abc import Mapping, MutableMapping
+from datetime import UTC, datetime, timedelta
 from itertools import pairwise, product
 from typing import Any
 
@@ -32,7 +32,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from stepkit_core.domain import Guide, GuideStatus, Page, Part, Step
+from stepkit_core.domain import BBox, Guide, GuideStatus, Page, Part, Region, RegionKind, Step
 from stepkit_core.pipeline.runner import (
     StageFailed,
     StageFn,
@@ -48,7 +48,15 @@ from stepkit_core.pipeline.transitions import (
     check_transition,
 )
 from stepkit_core.ports import JobState
-from stepkit_core.store.repositories import GuideRepository, StageOutputRepository
+from stepkit_core.store.models import STAGE_OUTPUT_ROWS, STAGE_OUTPUT_TABLES
+from stepkit_core.store.queue import MAX_ATTEMPTS, PostgresJobQueue
+from stepkit_core.store.repositories import (
+    _STAGE_OUTPUT_TYPE,
+    GuideRepository,
+    RowPatch,
+    StageOutput,
+    StageOutputRepository,
+)
 
 DIGEST = "d" * 64
 #: Deterministic ids, so "byte-identical" (AC3) is a property of the runner rather than an
@@ -80,49 +88,121 @@ async def _create_guide(session: AsyncSession, slug: str = "pipeline01") -> Guid
     return guide
 
 
-async def _page_stage(guide: Guide, outputs: StageOutputRepository) -> Sequence[Page]:
+#: What SEGMENTED puts in `steps.instruction_text`. Named for its author on purpose: the
+#: first version of the AC4a probe seeded this from SEGMENTED while calling it "written by
+#: a previous enrichment run", which disguised the provenance of the only value the test
+#: looked at and made a probe for ENRICHED's reset pass without ENRICHED ever writing text
+#: (M1 C2).
+SEGMENTED_SEED = "seeded by SEGMENTED, never by an enricher"
+
+
+def _enriched_text(label: str) -> str:
+    return f"enriched on {label}"
+
+
+async def _page_stage(guide: Guide, outputs: StageOutputRepository) -> StageOutput:
     """A RASTERIZED stand-in. Fixed ids, so a re-run writes the same primary keys."""
-    return [
-        Page(
-            id=_uid(f"page-{ordinal}"),
-            guide_id=guide.id,
-            ordinal=ordinal,
-            width_px=1654,
-            height_px=2339,
-            image_blob_key=DIGEST,
+    return StageOutput(
+        rows=[
+            Page(
+                id=_uid(f"page-{ordinal}"),
+                guide_id=guide.id,
+                ordinal=ordinal,
+                width_px=1654,
+                height_px=2339,
+                image_blob_key=DIGEST,
+            )
+            for ordinal in (1, 2, 3)
+        ]
+    )
+
+
+async def _region_stage(guide: Guide, outputs: StageOutputRepository) -> StageOutput:
+    """A LAID_OUT stand-in, built from whatever pages RASTERIZED left behind.
+
+    Reads through the repository rather than inventing page ids, because D-019's cascade
+    is only observable if the regions genuinely hang off the pages that get deleted.
+    """
+    pages = await outputs.list_pages(guide.id)
+    return StageOutput(
+        rows=[
+            Region(
+                id=_uid(f"region-{page.ordinal}"),
+                page_id=page.id,
+                kind=RegionKind.DIAGRAM,
+                bbox=BBox(x0=0.0, y0=0.0, x1=1.0, y1=1.0),
+            )
+            for page in pages
+        ]
+    )
+
+
+async def _step_stage(guide: Guide, outputs: StageOutputRepository) -> StageOutput:
+    return StageOutput(
+        rows=[
+            Step(
+                id=_uid(f"step-{ordinal}"),
+                guide_id=guide.id,
+                ordinal=ordinal,
+                instruction_text=SEGMENTED_SEED,
+            )
+            for ordinal in (1, 2)
+        ]
+    )
+
+
+async def _part_stage(guide: Guide, outputs: StageOutputRepository) -> StageOutput:
+    """An ENRICHED stand-in that writes **no** instruction text.
+
+    Kept deliberately patch-free: it is the probe for "an enrichment that produces no
+    prose leaves SEGMENTED's text alone". The enricher that does write prose is
+    `_enriching_stage`, and conflating the two is M1 C2.
+    """
+    return StageOutput(
+        rows=[Part(id=_uid("part-1"), guide_id=guide.id, name="cam lock", quantity=4)]
+    )
+
+
+def _enriching_stage(label: str) -> StageFn:
+    """An ENRICHED stand-in whose output is split, which is what ENRICHED really is.
+
+    `parts` rows plus a patch per step, and the text names the run, so an assertion can
+    tell run 2's output from run 1's -- and from `None`, which is what the repository
+    leaves when the reset runs and the write does not (M1 C1).
+    """
+
+    async def stage(guide: Guide, outputs: StageOutputRepository) -> StageOutput:
+        steps = await outputs.list_steps(guide.id)
+        return StageOutput(
+            rows=[Part(id=_uid("part-1"), guide_id=guide.id, name="cam lock", quantity=4)],
+            patches=[
+                RowPatch(
+                    target=Step, row_id=step.id, fields={"instruction_text": _enriched_text(label)}
+                )
+                for step in steps
+            ],
         )
-        for ordinal in (1, 2, 3)
-    ]
+
+    return stage
 
 
-async def _step_stage(guide: Guide, outputs: StageOutputRepository) -> Sequence[Step]:
-    return [
-        Step(
-            id=_uid(f"step-{ordinal}"),
-            guide_id=guide.id,
-            ordinal=ordinal,
-            instruction_text="written by a previous enrichment run",
-        )
-        for ordinal in (1, 2)
-    ]
-
-
-async def _part_stage(guide: Guide, outputs: StageOutputRepository) -> Sequence[Part]:
-    return [Part(id=_uid("part-1"), guide_id=guide.id, name="cam lock", quantity=4)]
-
-
-async def _exploding_stage(guide: Guide, outputs: StageOutputRepository) -> Sequence[Page]:
+async def _exploding_stage(guide: Guide, outputs: StageOutputRepository) -> StageOutput:
     raise BoomError("the rasterizer gave up")
 
 
-async def _empty_stage(guide: Guide, outputs: StageOutputRepository) -> Sequence[Page]:
-    return ()
+async def _empty_stage(guide: Guide, outputs: StageOutputRepository) -> StageOutput:
+    return StageOutput()
 
 
+#: A complete set, so the chain can be walked end to end the way the P0-11 worker will.
+#: DRAFTED owns no table (it assembles what earlier stages wrote), so its stand-in
+#: returns an empty `StageOutput`.
 STAGES: Mapping[GuideStatus, StageFn] = {
     GuideStatus.RASTERIZED: _page_stage,
+    GuideStatus.LAID_OUT: _region_stage,
     GuideStatus.SEGMENTED: _step_stage,
     GuideStatus.ENRICHED: _part_stage,
+    GuideStatus.DRAFTED: _empty_stage,
 }
 
 
@@ -171,6 +251,15 @@ def test_legal_transitions_is_a_frozen_mapping_of_frozen_sets() -> None:
     assert not isinstance(STAGE_SUCCESSOR, MutableMapping), type(STAGE_SUCCESSOR)
     for current, targets in LEGAL_TRANSITIONS.items():
         assert isinstance(targets, frozenset), f"{current}'s targets are mutable: {type(targets)}"
+    # M1 S1. The same hazard, in the three tables B-012's fix did not reach. These decide
+    # what a stage may delete, what it may insert and which tables that touches, so a
+    # single importer's mutation redirects every later `replace` in the process.
+    for name, table in (
+        ("STAGE_OUTPUT_ROWS", STAGE_OUTPUT_ROWS),
+        ("STAGE_OUTPUT_TABLES", STAGE_OUTPUT_TABLES),
+        ("_STAGE_OUTPUT_TYPE", _STAGE_OUTPUT_TYPE),
+    ):
+        assert not isinstance(table, MutableMapping), f"{name} is mutable: {type(table)}"
 
 
 def test_the_table_has_an_entry_for_every_guide_status() -> None:
@@ -350,6 +439,27 @@ def test_the_summary_includes_a_chained_cause() -> None:
     assert "the page is not a page" in summary, summary
 
 
+def test_the_summary_omits_a_context_the_author_suppressed() -> None:
+    """`raise ... from None` is a decision about what may be published (M1 I1).
+
+    `__suppress_context__` is the only record of it: `__context__` stays populated, so a
+    walker that reads `__cause__ or __context__` republishes the exception the author hid
+    -- into `Guide.last_error`, which reaches an API response (D-017.4). The inner value
+    here is a DSN on purpose: suppression is most often used where the context is the
+    thing that must not travel.
+    """
+    try:
+        try:
+            raise ValueError("postgresql://u:pw@h/db")
+        except ValueError:
+            raise BoomError("outer") from None
+    except BoomError as outer:
+        summary = summarise_failure(outer)
+    assert "outer" in summary, summary
+    assert "ValueError" not in summary, summary
+    assert "pw@h" not in summary, summary
+
+
 # ---------------------------------------------------------------------------
 # AC3 / AC4 / AC4a / AC5 -- the runner, against a real Postgres.
 # ---------------------------------------------------------------------------
@@ -441,8 +551,8 @@ async def test_a_failing_stage_rolls_back_its_own_partial_output(
     runner = StageRunner(session, STAGES)
     await runner.run(guide.id, FIRST_STAGE)
 
-    async def wrote_then_raised(g: Guide, outputs: StageOutputRepository) -> Sequence[Page]:
-        await outputs.replace(g.id, GuideStatus.RASTERIZED, [])
+    async def wrote_then_raised(g: Guide, outputs: StageOutputRepository) -> StageOutput:
+        await outputs.replace(g.id, GuideStatus.RASTERIZED, StageOutput())
         raise BoomError("after the delete")
 
     with pytest.raises(StageFailed):
@@ -476,7 +586,7 @@ async def test_a_failure_persists_a_summary_that_the_column_accepts(
     """AC4 + P0-05's first handoff: the queue discards `error`; the runner is the sink."""
     guide = await _create_guide(session)
 
-    async def huge(g: Guide, outputs: StageOutputRepository) -> Sequence[Page]:
+    async def huge(g: Guide, outputs: StageOutputRepository) -> StageOutput:
         raise BoomError("postgresql://u:pw@h/db " + "y" * 50_000)
 
     with pytest.raises(StageFailed):
@@ -570,21 +680,41 @@ async def test_the_enqueue_and_the_status_write_share_one_transaction(
 async def test_nothing_commits_when_the_enqueue_explodes(
     session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """AC5, negative control 2 of 2: the enqueue fails after its own insert.
+    """AC5: the enqueue fails after its own insert, and the stage output rolls back too.
 
-    If the status write had already been committed by an earlier transaction, the guide
-    would sit at `RASTERIZED` with nothing queued -- the lost wakeup itself.
+    **What this does not cover, stated plainly (M1 I4).** It was billed as the second
+    lost-wakeup shape -- "the status committed without the job" -- and that shape is not
+    reachable from here. `run` enqueues *before* it writes the status, so when the enqueue
+    raises, the successful status write has not been attempted: the only `set_status` in
+    the whole run is the `FAILED` one in the failure transaction. The assertion on `calls`
+    pins that ordering, so reordering those two statements turns this test red instead of
+    quietly leaving the second shape unprobed. What it does cover, and control 1 does not,
+    is the other direction of the same atomicity claim: a stage's rows must not survive an
+    enqueue that failed after them.
     """
     guide = await _create_guide(session)
-    from stepkit_core.store.queue import PostgresJobQueue
 
-    real = PostgresJobQueue.enqueue
+    calls: list[Any] = []
+    real_enqueue = PostgresJobQueue.enqueue
+    real_status = GuideRepository.set_status
 
     async def exploding(self: PostgresJobQueue, guide_id: uuid.UUID, stage: GuideStatus) -> Any:
-        await real(self, guide_id, stage)
+        calls.append("enqueue")
+        await real_enqueue(self, guide_id, stage)
         raise BoomError("the enqueue failed after inserting")
 
+    async def recording(
+        self: GuideRepository,
+        guide_id: uuid.UUID,
+        status: GuideStatus,
+        *,
+        last_error: str | None = None,
+    ) -> Guide:
+        calls.append(("set_status", status))
+        return await real_status(self, guide_id, status, last_error=last_error)
+
     monkeypatch.setattr(PostgresJobQueue, "enqueue", exploding)
+    monkeypatch.setattr(GuideRepository, "set_status", recording)
     with pytest.raises(StageFailed):
         await StageRunner(session, STAGES).run(guide.id, FIRST_STAGE)
 
@@ -596,37 +726,82 @@ async def test_nothing_commits_when_the_enqueue_explodes(
     assert pages == [], "stage output committed while the enqueue rolled back"
     assert stored is not None
     assert stored.status is GuideStatus.FAILED
+    assert calls == ["enqueue", ("set_status", GuideStatus.FAILED)], (
+        "the enqueue no longer precedes the status write, so this probe is not the "
+        f"control its docstring describes (M1 I4): {calls}"
+    )
 
 
 @integration
-async def test_rerunning_enriched_resets_the_instruction_text_it_wrote(
+async def test_rerunning_enriched_replaces_the_instruction_text_it_wrote(
     session: AsyncSession,
 ) -> None:
-    """AC4a. ENRICHED's output is split across `parts` and `steps.instruction_text`.
+    """AC4a, D-018. ENRICHED's output is split: `parts` rows *and* text on SEGMENTED's rows.
 
-    Without the reset, a re-run leaves the previous run's prose beside this run's parts
-    and the guide is silently a hybrid of two runs (D-007).
+    Two enrichment runs, each writing a text that names itself, over a SEGMENTED seed that
+    names *its* author. Run 2's text is what the steps must hold afterwards, and each value
+    the assertion rules out is a distinct defect: `SEGMENTED_SEED` means the enricher never
+    wrote, run 1's text means the re-run left a hybrid of two runs (D-007), and `None`
+    means the reset ran after the write instead of before it -- which is M1 C1, and which
+    the previous version of this probe asserted as the expected result.
     """
     guide = await _create_guide(session)
-    runner = StageRunner(session, STAGES)
     async with session.begin():
         await GuideRepository(session).set_status(guide.id, GuideStatus.LAID_OUT)
-    await runner.run(guide.id, GuideStatus.SEGMENTED)
-    async with session.begin():
-        before = await StageOutputRepository(session).list_steps(guide.id)
-    assert [step.instruction_text for step in before] == [
-        "written by a previous enrichment run"
-    ] * 2
 
-    await runner.run(guide.id, GuideStatus.ENRICHED)
+    await StageRunner(session, STAGES).run(guide.id, GuideStatus.SEGMENTED)
+    async with session.begin():
+        seeded = await StageOutputRepository(session).list_steps(guide.id)
+    assert [step.instruction_text for step in seeded] == [SEGMENTED_SEED] * 2
+
+    first: Mapping[GuideStatus, StageFn] = {
+        **STAGES,
+        GuideStatus.ENRICHED: _enriching_stage("run 1"),
+    }
+    await StageRunner(session, first).run(guide.id, GuideStatus.ENRICHED)
+    async with session.begin():
+        enriched = await StageOutputRepository(session).list_steps(guide.id)
+    assert [step.instruction_text for step in enriched] == [_enriched_text("run 1")] * 2, (
+        "ENRICHED's own instruction text was cleared by the reset that precedes it"
+    )
+
+    second: Mapping[GuideStatus, StageFn] = {
+        **STAGES,
+        GuideStatus.ENRICHED: _enriching_stage("run 2"),
+    }
+    await StageRunner(session, second).run(guide.id, GuideStatus.ENRICHED)
     async with session.begin():
         after = await StageOutputRepository(session).list_steps(guide.id)
         parts = await StageOutputRepository(session).list_parts(guide.id)
-    assert [step.instruction_text for step in after] == [None, None], (
-        "ENRICHED left the previous run's instruction text beside this run's parts"
+    assert [step.instruction_text for step in after] == [_enriched_text("run 2")] * 2, (
+        "a re-run of ENRICHED left run 1's prose, or no prose at all, beside run 2's parts"
     )
     assert len(parts) == 1
-    assert [step.ordinal for step in after] == [1, 2], "the reset deleted SEGMENTED's rows"
+    assert [step.ordinal for step in after] == [1, 2], "the re-run deleted SEGMENTED's rows"
+
+
+@integration
+async def test_an_enriched_run_with_no_patches_leaves_segmenteds_text_alone(
+    session: AsyncSession,
+) -> None:
+    """The reset is driven by the patches, not by the stage label (D-018).
+
+    `_part_stage` writes `parts` and nothing else. An implementation that resets
+    `instruction_text` whenever the stage *is* ENRICHED destroys a value this stage never
+    claimed to own; one that resets what the patches name leaves it alone.
+    """
+    guide = await _create_guide(session)
+    async with session.begin():
+        await GuideRepository(session).set_status(guide.id, GuideStatus.LAID_OUT)
+    runner = StageRunner(session, STAGES)
+    await runner.run(guide.id, GuideStatus.SEGMENTED)
+    await runner.run(guide.id, GuideStatus.ENRICHED)
+
+    async with session.begin():
+        steps = await StageOutputRepository(session).list_steps(guide.id)
+        parts = await StageOutputRepository(session).list_parts(guide.id)
+    assert [step.instruction_text for step in steps] == [SEGMENTED_SEED] * 2
+    assert len(parts) == 1
 
 
 @integration
@@ -755,3 +930,211 @@ async def test_a_missing_guide_is_a_lookup_error_not_a_stage_failure(
 ) -> None:
     with pytest.raises(LookupError):
         await StageRunner(session, STAGES).run(uuid.uuid4(), FIRST_STAGE)
+
+
+# ---------------------------------------------------------------------------
+# M1 review findings -- I2, I3 and D-019's rebuild.
+# ---------------------------------------------------------------------------
+
+
+async def _claim_for(session: AsyncSession, queue: PostgresJobQueue) -> Any:
+    async with session.begin():
+        claimed = await queue.claim("worker-1")
+    assert claimed is not None, "nothing was claimable, so the rest of this proves nothing"
+    return claimed
+
+
+@integration
+async def test_a_stale_job_fails_the_job_and_leaves_the_guide_untouched(
+    session: AsyncSession,
+) -> None:
+    """D-017.5, the half no probe reached: `IllegalTransition` with a claim in hand (M1 I2).
+
+    Every earlier test that raised this passed `job=None`, so the `fail` call in that
+    branch was never executed. It is load-bearing: the queue and the guide disagree, the
+    guide is not at fault and must not be marked `FAILED`, and the job *is* at fault and
+    must back off rather than be reclaimed every five minutes forever.
+    """
+    guide = await _create_guide(session)
+    queue = PostgresJobQueue(session)
+    async with session.begin():
+        await enqueue_stage(session, guide.id, FIRST_STAGE)
+    claimed = await _claim_for(session, queue)
+    # The guide moves on without the job: the claim now names a stage the guide cannot
+    # take, which is exactly the shape of a job left behind by a restarted pipeline.
+    async with session.begin():
+        await GuideRepository(session).set_status(guide.id, GuideStatus.PUBLISHED)
+
+    with pytest.raises(IllegalTransition):
+        await StageRunner(session, STAGES).run(guide.id, FIRST_STAGE, job=claimed)
+
+    async with session.begin():
+        stored = await GuideRepository(session).get(guide.id)
+        jobs = await _rows(session, "jobs")
+        pages = await _rows(session, "pages")
+    assert stored is not None
+    assert stored.status is GuideStatus.PUBLISHED, "a stale job moved a healthy guide"
+    assert stored.last_error is None, stored.last_error
+    assert pages == [], "a rejected stage wrote output"
+    assert len(jobs) == 1
+    assert jobs[0]["state"] == JobState.FAILED.value, jobs
+    assert jobs[0]["attempts"] == 1, jobs
+
+
+@integration
+async def test_a_permanently_stale_job_reaches_dead_instead_of_being_reclaimed_forever(
+    session: AsyncSession,
+) -> None:
+    """The other half of D-017.5: the backoff those failures feed actually terminates.
+
+    A job whose target the guide can never take is bogus for good. Without the `fail`
+    call it would be reclaimed at every visibility timeout for the life of the deployment.
+    The clock is injected so the retries are due immediately rather than in real seconds.
+    """
+    guide = await _create_guide(session)
+    moment = [datetime.now(UTC)]
+
+    def clock() -> datetime:
+        return moment[0]
+
+    queue = PostgresJobQueue(session, clock=clock)
+    async with session.begin():
+        await enqueue_stage(session, guide.id, FIRST_STAGE, clock=clock)
+    async with session.begin():
+        await GuideRepository(session).set_status(guide.id, GuideStatus.PUBLISHED)
+
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        claimed = await _claim_for(session, queue)
+        with pytest.raises(IllegalTransition):
+            await StageRunner(session, STAGES, clock=clock).run(guide.id, FIRST_STAGE, job=claimed)
+        async with session.begin():
+            jobs = await _rows(session, "jobs")
+        assert jobs[0]["attempts"] == attempt, jobs
+        moment[0] += timedelta(minutes=1)
+
+    assert jobs[0]["state"] == JobState.DEAD.value, jobs
+    async with session.begin():
+        stored = await GuideRepository(session).get(guide.id)
+    assert stored is not None
+    assert stored.status is GuideStatus.PUBLISHED
+    assert stored.last_error is None
+
+
+@integration
+async def test_a_registered_published_stage_cannot_drive_a_drafted_guide(
+    session: AsyncSession,
+) -> None:
+    """M1 I3. `DRAFTED -> PUBLISHED` is a legal transition and an illegal *stage*.
+
+    Validated with `check_transition`, this run passes the gate, then reaches
+    `STAGE_SUCCESSOR[PUBLISHED]`, raises `KeyError`, and is caught by the generic handler
+    -- which writes a healthy `DRAFTED` guide to `FAILED` for a fault in the caller. The
+    method's own docstring promises the opposite.
+    """
+    guide = await _create_guide(session)
+    async with session.begin():
+        await GuideRepository(session).set_status(guide.id, GuideStatus.DRAFTED)
+
+    with pytest.raises(IllegalTransition):
+        await StageRunner(session, {GuideStatus.PUBLISHED: _empty_stage}).run(
+            guide.id, GuideStatus.PUBLISHED
+        )
+
+    async with session.begin():
+        stored = await GuideRepository(session).get(guide.id)
+    assert stored is not None
+    assert stored.status is GuideStatus.DRAFTED, "publishing by job marked a healthy guide"
+    assert stored.last_error is None, stored.last_error
+
+
+@integration
+async def test_re_running_rasterized_cascades_the_layout_away_and_queues_the_rebuild(
+    session: AsyncSession,
+) -> None:
+    """D-019. The cascade is intended, and the guide is not left in the hole it makes.
+
+    `regions.page_id` is `ON DELETE CASCADE`, so replacing RASTERIZED's pages takes
+    LAID_OUT's regions with them -- there is no page identity stable across two
+    rasterization runs, so a region kept across one would describe an image that changed.
+    What stops that being a silent hole is the successor job this asserts: the guide
+    rebuilds from where it was put back to.
+    """
+    guide = await _create_guide(session)
+    runner = StageRunner(session, STAGES)
+    await runner.run(guide.id, FIRST_STAGE)
+    await runner.run(guide.id, GuideStatus.LAID_OUT)
+    async with session.begin():
+        assert len(await StageOutputRepository(session).list_regions(guide.id)) == 3
+
+    # Through FAILED, because a backwards re-run is not in the transition table
+    # (D-017's own consequence) and `FAILED -> RASTERIZED` is the edge D-019 names.
+    async with session.begin():
+        await GuideRepository(session).set_status(guide.id, GuideStatus.FAILED)
+    await runner.run(guide.id, FIRST_STAGE)
+
+    async with session.begin():
+        outputs = StageOutputRepository(session)
+        pages = await outputs.list_pages(guide.id)
+        regions = await outputs.list_regions(guide.id)
+        pending = [
+            job["stage"] for job in await _rows(session, "jobs") if job["state"] == "pending"
+        ]
+    assert len(pages) == 3, "the re-run did not rewrite its own output"
+    assert regions == [], "the cascade D-019 declares intended did not happen"
+    assert GuideStatus.LAID_OUT.value in pending, (
+        "RASTERIZED was re-run and nothing is queued to rebuild the layout it destroyed"
+    )
+
+
+async def _drain(session: AsyncSession, runner: StageRunner) -> None:
+    """Claim and run until nothing is due, exactly as the P0-11 worker will."""
+    queue = PostgresJobQueue(session)
+    for _ in range(len(STAGE_TARGETS) + 1):
+        async with session.begin():
+            claimed = await queue.claim("worker-1")
+        if claimed is None:
+            return
+        await runner.run(claimed.guide_id, claimed.stage, job=claimed)
+    raise AssertionError("the queue never drained; the successor chain is looping")
+
+
+@integration
+async def test_a_rebuilt_guide_walks_back_to_where_it_was(session: AsyncSession) -> None:
+    """D-019's promise end to end: a re-run invalidates downstream, and the guide rebuilds.
+
+    The chain is re-enqueued one hop per run, because each stage queues its own successor.
+    Enqueuing the whole chain up front was rejected in `runner.py`: the far jobs are not
+    legal targets yet, so they would fail and reach `DEAD` before the near ones ran --
+    which is the hole D-019 exists to close, reintroduced by the eager fix.
+    """
+    guide = await _create_guide(session)
+    runner = StageRunner(session, STAGES)
+    await runner.run(guide.id, FIRST_STAGE)
+    await _drain(session, runner)
+    async with session.begin():
+        built = await GuideRepository(session).get(guide.id)
+        first_regions = await StageOutputRepository(session).list_regions(guide.id)
+    assert built is not None
+    assert built.status is GuideStatus.DRAFTED, "the first pass never reached DRAFTED"
+    assert len(first_regions) == 3
+
+    # A failure somewhere, then an operator re-running the pipeline from the top: the
+    # `FAILED -> RASTERIZED` edge D-019 names as the way the cascade is reached.
+    async with session.begin():
+        await GuideRepository(session).set_status(guide.id, GuideStatus.FAILED)
+    await runner.run(guide.id, FIRST_STAGE)
+    async with session.begin():
+        assert await StageOutputRepository(session).list_regions(guide.id) == []
+    await _drain(session, runner)
+
+    async with session.begin():
+        outputs = StageOutputRepository(session)
+        stored = await GuideRepository(session).get(guide.id)
+        regions = await outputs.list_regions(guide.id)
+        steps = await outputs.list_steps(guide.id)
+        parts = await outputs.list_parts(guide.id)
+    assert stored is not None
+    assert stored.status is GuideStatus.DRAFTED, "the chain stalled short of where it was"
+    assert len(regions) == 3
+    assert len(steps) == 2
+    assert len(parts) == 1

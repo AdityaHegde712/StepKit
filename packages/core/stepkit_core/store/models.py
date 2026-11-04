@@ -22,6 +22,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Mapping
 from datetime import datetime
+from types import MappingProxyType
 from typing import Final, cast
 
 from sqlalchemy import (
@@ -258,16 +259,24 @@ class JobRow(Base):
 # DRAFTED, PUBLISHED, RECEIVED and FAILED are absent and must stay absent: none of them
 # produces rows of its own (DRAFTED assembles rows earlier stages wrote, PUBLISHED is a
 # human action), so admitting them would make `replace` a silent no-op.
-STAGE_OUTPUT_ROWS: Final[Mapping[GuideStatus, tuple[type[Base], ...]]] = {
-    GuideStatus.RASTERIZED: (PageRow,),
-    GuideStatus.LAID_OUT: (RegionRow,),
-    GuideStatus.SEGMENTED: (StepRow,),
-    GuideStatus.ENRICHED: (PartRow,),
-}
+#
+# `MappingProxyType` for B-012's reason, which reaches further than the transition tables
+# the fix was first applied to (M1 S1): this mapping decides what a `replace` deletes, so
+# one importer's mutation silently redirects every later stage re-run in the process.
+STAGE_OUTPUT_ROWS: Final[Mapping[GuideStatus, tuple[type[Base], ...]]] = MappingProxyType(
+    {
+        GuideStatus.RASTERIZED: (PageRow,),
+        GuideStatus.LAID_OUT: (RegionRow,),
+        GuideStatus.SEGMENTED: (StepRow,),
+        GuideStatus.ENRICHED: (PartRow,),
+    }
+)
 
-STAGE_OUTPUT_TABLES: Final[Mapping[GuideStatus, tuple[Table, ...]]] = {
-    # `DeclarativeBase.__table__` is typed as the wider `FromClause`; for a mapped class
-    # with a `__tablename__` it is always a `Table`.
-    stage: tuple(cast("Table", row.__table__) for row in rows)
-    for stage, rows in STAGE_OUTPUT_ROWS.items()
-}
+STAGE_OUTPUT_TABLES: Final[Mapping[GuideStatus, tuple[Table, ...]]] = MappingProxyType(
+    {
+        # `DeclarativeBase.__table__` is typed as the wider `FromClause`; for a mapped
+        # class with a `__tablename__` it is always a `Table`.
+        stage: tuple(cast("Table", row.__table__) for row in rows)
+        for stage, rows in STAGE_OUTPUT_ROWS.items()
+    }
+)

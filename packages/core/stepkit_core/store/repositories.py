@@ -27,18 +27,29 @@ without it. Keeping an option that changes nothing would be the speculative gene
 D-008 forbids; the test is what stops the hazard coming back. If a future repository ever
 returns or caches an ORM instance, that test is the one that will fail.
 
-**Idempotence (D-007).** `StageOutputRepository.replace` deletes a stage's rows for one
-guide and inserts the new ones on the same session, so the delete cannot outlive a failed
-insert. The deletion scope is declared as data in `models.STAGE_OUTPUT_ROWS`.
+**Idempotence (D-007, D-018).** `StageOutputRepository.replace` takes the whole
+`StageOutput` -- the rows a stage creates *and* the fields it writes onto rows an earlier
+stage made -- and deletes, resets, inserts and patches on one session, so no half of it
+can outlive a failure in another. The deletion scope is declared as data in
+`models.STAGE_OUTPUT_ROWS`; the reset scope is read off the patches themselves, so no
+caller branches on `GuideStatus` to write a split output correctly.
+
+**A re-run invalidates what follows it (D-019).** `regions.page_id` is `ON DELETE
+CASCADE`, so replacing RASTERIZED's pages takes LAID_OUT's regions with them. That is
+intended, not an accident of the schema: no page identity survives a re-rasterization, so
+a region kept across one would point at an image that has changed. The runner re-enqueues
+the successor, and the guide rebuilds.
 """
 
 from __future__ import annotations
 
 import uuid
 from collections.abc import Mapping, Sequence
-from typing import Final
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import Any, Final, cast
 
-from sqlalchemy import Delete, delete, select, update
+from sqlalchemy import ColumnElement, CursorResult, Delete, Table, delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from stepkit_core.clock import utc_now
@@ -56,22 +67,67 @@ from stepkit_core.store.models import (
 __all__ = [
     "GuideNotFoundError",
     "GuideRepository",
+    "RowPatch",
     "StageOutput",
     "StageOutputRepository",
+    "StageRow",
 ]
 
-#: Everything a pipeline stage may hand to `StageOutputRepository.replace`.
-type StageOutput = Page | Region | Step | Part
+#: A row a stage creates in a table it owns.
+type StageRow = Page | Region | Step | Part
+
+
+@dataclass(frozen=True)
+class RowPatch:
+    """One field write onto a row an earlier stage created (D-018).
+
+    `target` names the domain type, not the table: the stage vocabulary is domain models
+    everywhere else on this boundary, and the table is derived here from `_PATCH_ROW`.
+    `fields` is restricted to nullable columns, because `replace` resets every field its
+    patches name before applying them -- a non-nullable column has no "no stage has
+    written this yet" value to reset *to* (D-014.4), so patching one would make the reset
+    either a lie or an IntegrityError.
+    """
+
+    target: type[StageRow]
+    row_id: uuid.UUID
+    fields: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class StageOutput:
+    """Everything one stage writes: new rows, and fields on rows earlier stages made.
+
+    Both default empty, so a stage whose whole output is new rows in one table reads as
+    it always did. The shape carries the meaning (D-018): empty `rows` with non-empty
+    `patches` is an enrichment by construction, so nothing below has to branch on
+    `GuideStatus` to write it correctly.
+    """
+
+    rows: Sequence[StageRow] = ()
+    patches: Sequence[RowPatch] = field(default_factory=tuple)
+
 
 # Which domain type each row-producing stage emits. Paired with `STAGE_OUTPUT_ROWS` in
 # `models.py`: that one says what to delete, this one says what may be inserted. A stage
 # missing from either mapping is rejected rather than silently writing nothing.
-_STAGE_OUTPUT_TYPE: Final[Mapping[GuideStatus, type[StageOutput]]] = {
-    GuideStatus.RASTERIZED: Page,
-    GuideStatus.LAID_OUT: Region,
-    GuideStatus.SEGMENTED: Step,
-    GuideStatus.ENRICHED: Part,
-}
+#
+# `MappingProxyType` for B-012's reason (M1 S1): a `Final[Mapping]` annotation is a note
+# to the type checker, and a plain dict behind it is process-wide mutable state.
+_STAGE_OUTPUT_TYPE: Final[Mapping[GuideStatus, type[StageRow]]] = MappingProxyType(
+    {
+        GuideStatus.RASTERIZED: Page,
+        GuideStatus.LAID_OUT: Region,
+        GuideStatus.SEGMENTED: Step,
+        GuideStatus.ENRICHED: Part,
+    }
+)
+
+#: The row class behind each patchable domain type. Separate from `_STAGE_OUTPUT_TYPE`
+#: because a patch names the type it *writes onto*, which is some earlier stage's output.
+_PATCH_ROW: Final[Mapping[type[StageRow], type[Base]]] = MappingProxyType(
+    {Page: PageRow, Region: RegionRow, Step: StepRow, Part: PartRow}
+)
 
 # Bound on an unqualified listing. An API handler that forgets to page is a slow query
 # against the whole table; a caller that needs more asks for more.
@@ -112,7 +168,7 @@ def _row_to_guide(row: GuideRow) -> Guide:
     )
 
 
-def _output_to_row(output: StageOutput) -> Base:
+def _output_to_row(output: StageRow) -> Base:
     """Map one domain stage output to its row. Exhaustive by construction.
 
     A `match` with no default arm is deliberate: adding a sixth stage output without a
@@ -196,24 +252,61 @@ def _row_to_part(row: PartRow) -> Part:
     )
 
 
-def _delete_for(stage: GuideStatus, guide_id: uuid.UUID) -> list[Delete]:
-    """Statements that remove exactly `stage`'s output for exactly `guide_id` (AC4).
+def _scope_to_guide(row_type: type[Base], guide_id: uuid.UUID) -> ColumnElement[bool]:
+    """The predicate that confines a statement on `row_type` to one guide.
 
     `regions` is scoped through its page because a `Region` carries `page_id` and not
     `guide_id` (domain/region.py). The subquery is the scoping: a bare
-    `DELETE FROM regions` would take every guide's layout with it.
+    `DELETE FROM regions` would take every guide's layout with it. Shared by the delete
+    half of `replace` and by the patch reset, so the two cannot drift apart -- a reset
+    that forgot the scope would null a column across every guide in the database.
     """
-    statements: list[Delete] = []
-    for row_type in STAGE_OUTPUT_ROWS[stage]:
-        if row_type is RegionRow:
-            statements.append(
-                delete(RegionRow).where(
-                    RegionRow.page_id.in_(select(PageRow.id).where(PageRow.guide_id == guide_id))
-                )
+    if row_type is RegionRow:
+        return RegionRow.page_id.in_(select(PageRow.id).where(PageRow.guide_id == guide_id))
+    return row_type.guide_id == guide_id  # type: ignore[attr-defined,no-any-return]
+
+
+def _delete_for(stage: GuideStatus, guide_id: uuid.UUID) -> list[Delete]:
+    """Statements that remove exactly `stage`'s own rows for exactly `guide_id` (AC4).
+
+    "Own rows" and not "everything the stage wrote": fields it patched onto an earlier
+    stage's rows are reset separately, from the patches themselves (D-018).
+
+    **The delete cascades downstream, and that is intended (D-019).** `regions.page_id`
+    is `ON DELETE CASCADE`, so deleting RASTERIZED's pages takes LAID_OUT's regions with
+    them. Preserving them was rejected: there is no page identity stable across two
+    rasterization runs, so a surviving region would describe an image that has changed.
+    The runner re-enqueues the successor so the guide rebuilds.
+    """
+    return [
+        delete(row_type).where(_scope_to_guide(row_type, guide_id))
+        for row_type in STAGE_OUTPUT_ROWS[stage]
+    ]
+
+
+def _patch_target(patch: RowPatch) -> type[Base]:
+    """The row class a patch writes onto, with its field names checked against it.
+
+    Both failures are rejected here rather than at the UPDATE, because both are silent
+    there: an unknown column raises far from the stage that named it, and a non-nullable
+    one makes the reset step in `replace` impossible to perform honestly.
+    """
+    row_type = _PATCH_ROW.get(patch.target)
+    if row_type is None:
+        raise ValueError(
+            f"{patch.target.__name__} is not a patchable output type; "
+            f"expected one of {sorted(t.__name__ for t in _PATCH_ROW)}"
+        )
+    columns = cast("Table", row_type.__table__).columns
+    for name in patch.fields:
+        if name not in columns:
+            raise ValueError(f"{patch.target.__name__} has no field {name!r} to patch")
+        if not columns[name].nullable:
+            raise ValueError(
+                f"{patch.target.__name__}.{name} is not nullable, so a re-run could not "
+                "reset it; a patch must target a field that has an absent value (D-014.4)"
             )
-        else:
-            statements.append(delete(row_type).where(row_type.guide_id == guide_id))  # type: ignore[attr-defined]
-    return statements
+    return row_type
 
 
 class GuideRepository:
@@ -282,18 +375,29 @@ class StageOutputRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    async def replace(
-        self, guide_id: uuid.UUID, stage: GuideStatus, rows: Sequence[StageOutput]
-    ) -> None:
-        """Replace everything `stage` wrote for `guide_id` with `rows` (AC4, D-007).
+    async def replace(self, guide_id: uuid.UUID, stage: GuideStatus, output: StageOutput) -> None:
+        """Replace everything `stage` wrote for `guide_id` with `output` (AC4, D-007, D-018).
 
-        Delete and insert share the caller's transaction, so a stage that raises midway
-        leaves the previous output intact. A separate transaction for the delete would
-        leave a guide missing a stage with nothing queued to rewrite it.
+        Four statements, one transaction, in this order:
 
-        Raises `ValueError` for a stage that owns no rows and `TypeError` for a row the
-        stage does not produce. Both would otherwise be silent: the first deletes nothing
-        and inserts nothing, the second deletes the real output and then fails to insert.
+        1. delete the rows `stage` owns;
+        2. reset every field `output.patches` targets, across this guide, to `None`;
+        3. insert `output.rows`;
+        4. apply the patches.
+
+        Step 2 is what makes a stage with a split output idempotent. ENRICHED writes
+        `parts` rows *and* `steps.instruction_text`, and the steps belong to SEGMENTED, so
+        deleting `STAGE_OUTPUT_ROWS[ENRICHED]` replaces only half of what the stage wrote.
+        It is driven by the patches rather than by a branch on `GuideStatus` (which is how
+        this was first written, and why ENRICHED could never succeed -- the reset ran
+        *after* the enricher's own write, M1 C1): a stage that patches nothing resets
+        nothing, and a future stage that patches something else is covered unchanged.
+
+        Raises `ValueError` for a stage that owns no rows, for a patch that names a field
+        the row has not got or cannot reset, and for a patch that matches no row; and
+        `TypeError` for a row the stage does not produce. Each would otherwise be silent:
+        the first deletes nothing and inserts nothing, and the last writes nothing while
+        the stage reports success.
         """
         expected = _STAGE_OUTPUT_TYPE.get(stage)
         if expected is None:
@@ -301,37 +405,71 @@ class StageOutputRepository:
                 f"{stage} is not a row-producing stage; "
                 f"expected one of {sorted(s.value for s in _STAGE_OUTPUT_TYPE)}"
             )
-        wrong = sorted({type(row).__name__ for row in rows if not isinstance(row, expected)})
+        wrong = sorted({type(row).__name__ for row in output.rows if not isinstance(row, expected)})
         if wrong:
             raise TypeError(f"{stage} produces {expected.__name__}, not {', '.join(wrong)}")
+        targets = [_patch_target(patch) for patch in output.patches]
 
         for statement in _delete_for(stage, guide_id):
             await self._session.execute(statement)
-        if stage is GuideStatus.ENRICHED:
-            # ENRICHED's output is split (P0-06 AC4a, D-017): it writes `parts` rows *and*
-            # `steps.instruction_text`, and steps belong to SEGMENTED, so deleting
-            # `STAGE_OUTPUT_ROWS[ENRICHED]` only replaces half of what this stage wrote.
-            # The reset lives here rather than in the runner because this method's whole
-            # contract is "everything `stage` wrote"; a second caller -- P0-09, a backfill
-            # script -- would otherwise skip it and silently produce a guide that is half
-            # one enrichment run and half another.
-            await self.clear_instruction_text(guide_id)
-        self._session.add_all([_output_to_row(row) for row in rows])
+        await self._reset_patched_fields(guide_id, output.patches, targets)
+        self._session.add_all([_output_to_row(row) for row in output.rows])
+        await self._session.flush()
+        for patch, row_type in zip(output.patches, targets, strict=True):
+            await self._apply_patch(guide_id, patch, row_type)
         await self._session.flush()
 
-    async def clear_instruction_text(self, guide_id: uuid.UUID) -> None:
-        """Return every step of `guide_id` to "no enricher has run" (D-014.4).
+    async def _reset_patched_fields(
+        self,
+        guide_id: uuid.UUID,
+        patches: Sequence[RowPatch],
+        targets: Sequence[type[Base]],
+    ) -> None:
+        """Return every field the patches name to "no stage has written this" (D-014.4).
 
-        `None` rather than `""`: the domain distinguishes "not enriched" from "enriched to
-        nothing", and collapsing them would make an un-rerun guide indistinguishable from
-        a broken model (`domain/step.py`). A narrow UPDATE and not a delete-and-reinsert,
-        because the step rows themselves are SEGMENTED's output and re-running ENRICHED
-        must touch nothing upstream (D-007).
+        Guide-wide, not patch-wide: a re-run that patches fewer rows than the last one
+        must not leave the last run's values on the rows it no longer touches. That is
+        the whole hazard -- half of one run beside half of another, with nothing to
+        notice it. `None` rather than `""`, because the domain distinguishes "not
+        enriched" from "enriched to nothing" (`domain/step.py`).
+
+        A narrow UPDATE and not a delete-and-reinsert: the rows themselves belong to an
+        earlier stage, and re-running this one must not touch upstream output (D-007).
         """
-        await self._session.execute(
-            update(StepRow).where(StepRow.guide_id == guide_id).values(instruction_text=None)
+        fields = {
+            (row_type, name)
+            for patch, row_type in zip(patches, targets, strict=True)
+            for name in patch.fields
+        }
+        for row_type, name in sorted(fields, key=lambda pair: (pair[0].__name__, pair[1])):
+            await self._session.execute(
+                update(row_type).where(_scope_to_guide(row_type, guide_id)).values({name: None})
+            )
+        if fields:
+            await self._session.flush()
+
+    async def _apply_patch(
+        self, guide_id: uuid.UUID, patch: RowPatch, row_type: type[Base]
+    ) -> None:
+        """Write one patch, scoped to the guide as well as to the row id.
+
+        The guide scope is not redundant with the primary key: it is what stops a stage
+        that computed an id from another guide's output writing across the boundary every
+        other statement here respects. A patch matching no row raises, because a stage
+        whose enrichment landed nowhere must not report success (B-009's rule: the
+        failure has to be observable).
+        """
+        statement = (
+            update(row_type)
+            .where(row_type.id == patch.row_id, _scope_to_guide(row_type, guide_id))  # type: ignore[attr-defined]
+            .values(dict(patch.fields))
         )
-        await self._session.flush()
+        result = cast("CursorResult[Any]", await self._session.execute(statement))
+        if result.rowcount == 0:
+            raise ValueError(
+                f"patch for {patch.target.__name__} {patch.row_id} matched no row of "
+                f"guide {guide_id}"
+            )
 
     async def list_pages(self, guide_id: uuid.UUID) -> list[Page]:
         result = await self._session.execute(

@@ -17,17 +17,29 @@ from typing import Any
 import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
-from sqlalchemy import select, text
+from sqlalchemy import CheckConstraint, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError, InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
-from stepkit_core.domain import BBox, Guide, GuideStatus, Page, Part, Region, RegionKind, Step
+from stepkit_core.domain import (
+    BLOB_KEY_PATTERN,
+    BBox,
+    Guide,
+    GuideStatus,
+    Page,
+    Part,
+    Region,
+    RegionKind,
+    Step,
+)
 from stepkit_core.ports import JobState
-from stepkit_core.store.models import Base, GuideVersionRow, JobRow
+from stepkit_core.store.models import STAGE_OUTPUT_ROWS, Base, GuideVersionRow, JobRow
 from stepkit_core.store.queue import PostgresJobQueue
 from stepkit_core.store.repositories import (
     GuideNotFoundError,
     GuideRepository,
+    RowPatch,
+    StageOutput,
     StageOutputRepository,
 )
 
@@ -116,6 +128,16 @@ async def test_migrated_schema_matches_the_declarative_models(engine: AsyncEngin
 
     The repository tests run against the migrated schema, so without this the models could
     declare a column the database does not have and only P0-10 would find out.
+
+    **What `compare_metadata` cannot see, and therefore what this test does not claim.**
+    Alembic's autogenerate comparison covers tables, columns, types, nullability, indexes
+    and unique constraints. It does **not** compare CHECK constraints at all. Every CHECK
+    in M1 is invisible here: the two blob-key digest patterns, the slug charset, the four
+    enum CHECKs, the bbox bounds, `quantity > 0` and `attempts >= 0`. D-016's consequence
+    note named this test as the whole mitigation for "constraints are stated twice and can
+    drift"; it is only half of it. The CHECK half is
+    `test_every_check_constraint_in_the_live_database_matches_the_models` below, and the
+    narrower blob-key probe beside it. M1 review finding C3.
     """
 
     def _diff(connection: Any) -> list[Any]:
@@ -125,6 +147,147 @@ async def test_migrated_schema_matches_the_declarative_models(engine: AsyncEngin
     async with engine.connect() as connection:
         differences = await connection.run_sync(_diff)
     assert differences == [], f"models and migration disagree: {differences}"
+
+
+# The CHECK half of the same question. `compare_metadata` above is blind to it (C3), so
+# these two read the constraints out of the running server instead.
+
+MIRROR_SCHEMA = "models_mirror"
+
+CHECK_CONSTRAINTS_SQL = text("""
+    SELECT rel.relname  AS table_name,
+           con.conname  AS constraint_name,
+           pg_get_constraintdef(con.oid) AS definition
+    FROM pg_constraint AS con
+    JOIN pg_class      AS rel ON rel.oid = con.conrelid
+    JOIN pg_namespace  AS ns  ON ns.oid = rel.relnamespace
+    WHERE con.contype = 'c' AND ns.nspname = :schema
+""")
+
+
+async def _live_check_constraints(
+    connection: AsyncConnection, schema: str
+) -> dict[tuple[str, str], str]:
+    """Every CHECK in one schema, as the server itself renders it."""
+    result = await connection.execute(CHECK_CONSTRAINTS_SQL, {"schema": schema})
+    return {(row.table_name, row.constraint_name): row.definition for row in result}
+
+
+def _declared_check_constraint_names() -> set[tuple[str, str]]:
+    # `Constraint.name` is typed as `str | _NoneName | None`; the `str` test both
+    # narrows it and drops any constraint SQLAlchemy left unnamed, which cannot be
+    # compared by name and which `test_metadata_has_a_naming_convention` already forbids.
+    return {
+        (table.name, constraint.name)
+        for table in Base.metadata.tables.values()
+        for constraint in table.constraints
+        if isinstance(constraint, CheckConstraint) and isinstance(constraint.name, str)
+    }
+
+
+async def test_every_check_constraint_in_the_live_database_matches_the_models(
+    engine: AsyncEngine,
+) -> None:
+    """D-016.2's constraints, compared where they actually live. M1 review finding C3.
+
+    `test_migrated_schema_matches_the_declarative_models` cannot do this: alembic's
+    `compare_metadata` does not look at CHECK constraints, so `models.py` could
+    interpolate one pattern while `0001_initial.py` hard-codes another and nothing in the
+    suite would redden. `BLOB_KEY_PATTERN` is the live example -- interpolated in the
+    models, spelled out in the migration, and the column it guards is a path-traversal
+    boundary (D-015.4).
+
+    **How the two sides are made comparable, and what that erases.** Postgres does not
+    store clause text; it stores a parse tree and re-renders it, adding casts
+    (`(public_slug)::text`), parentheses and spacing that no author wrote. Normalising
+    that by hand -- stripping `::text`, collapsing parens -- is how a comparison quietly
+    stops being able to fail, which is B-009's defect class and the reason C3 exists.
+
+    So nothing here is normalised. The models' DDL is executed into a scratch schema on
+    the same server, inside a transaction that is always rolled back, and **both** sides
+    are then read back through `pg_get_constraintdef`. The same parser and the same
+    deparser see both, so any textual difference is a real difference in the clause.
+
+    What the comparison does erase, stated plainly:
+
+    * **The schema name.** Constraints are keyed by `(table, constraint name)`, so
+      `models_mirror.guides` and `public.guides` compare as the same table. Nothing else
+      about either side is rewritten or dropped.
+    * **Nothing about the clause itself.** Not casts, not spacing, not parenthesisation,
+      not the regex literal, not the enum value list. `'^[0-9a-f]{64}$'` and
+      `'^[0-9a-fA-F]{64}$'` are different strings and compare unequal, which is the whole
+      point.
+
+    The residual weakness runs the safe way: this compares *text*, not meaning, so two
+    clauses that are logically equal but written differently (`quantity > 0` against
+    `0 < quantity`) would fail. That is a false red, which a reader fixes; it is not a
+    false green, which a reader never sees.
+    """
+    declared = _declared_check_constraint_names()
+    async with engine.connect() as connection:
+        transaction = await connection.begin()
+        try:
+            await connection.execute(text(f'DROP SCHEMA IF EXISTS "{MIRROR_SCHEMA}" CASCADE'))
+            await connection.execute(text(f'CREATE SCHEMA "{MIRROR_SCHEMA}"'))
+            # Only the mirror, so `create_all` cannot see the migrated tables in `public`
+            # and decide there is nothing to create. LOCAL so the setting dies with the
+            # transaction rather than riding a pooled connection into the next test.
+            await connection.execute(text(f'SET LOCAL search_path TO "{MIRROR_SCHEMA}"'))
+            await connection.run_sync(lambda sync: Base.metadata.create_all(sync, checkfirst=False))
+            migrated = await _live_check_constraints(connection, "public")
+            from_models = await _live_check_constraints(connection, MIRROR_SCHEMA)
+        finally:
+            # The rollback is the cleanup: DDL is transactional in Postgres, so the
+            # scratch schema never exists for anyone else, on success or on failure.
+            await transaction.rollback()
+
+    # Non-vacuity, first. Two empty reads would compare equal and prove nothing, and a
+    # CHECK that the migration never created is the drift this test exists to catch.
+    assert set(migrated) == declared, (
+        "the migrated schema does not hold exactly the CHECK constraints the models "
+        f"declare; missing: {sorted(declared - set(migrated))}, "
+        f"unexpected: {sorted(set(migrated) - declared)}"
+    )
+
+    disagreeing = {
+        key: (migrated[key], from_models.get(key))
+        for key in sorted(migrated)
+        if migrated.get(key) != from_models.get(key)
+    }
+    assert not disagreeing, (
+        "the migration and the models declare different CHECK clauses "
+        f"(migrated, models): {disagreeing}"
+    )
+
+
+async def test_the_live_database_enforces_the_domains_blob_key_pattern(
+    engine: AsyncEngine,
+) -> None:
+    """D-015.4, read off the server rather than off the metadata.
+
+    `test_store_schema.py::test_durable_constrained_string_is_bounded_and_checked` asserts
+    the same thing against `Base.metadata`, which is the side that imports the pattern --
+    it cannot fail when the migration is what holds the stale spelling. Postgres keeps a
+    string literal verbatim inside the deparsed clause, so this needs no normalisation at
+    all: the domain's pattern is either in the live constraint or it is not.
+    """
+    async with engine.connect() as connection:
+        migrated = await _live_check_constraints(connection, "public")
+
+    digest_constraints = {
+        ("guides", "ck_guides_source_blob_key_is_a_digest"),
+        ("pages", "ck_pages_image_blob_key_is_a_digest"),
+    }
+    missing = digest_constraints - set(migrated)
+    assert not missing, f"the live schema has no digest CHECK for: {sorted(missing)}"
+
+    stale = {
+        key: migrated[key] for key in digest_constraints if BLOB_KEY_PATTERN not in migrated[key]
+    }
+    assert not stale, (
+        f"the live database does not enforce the domain's BLOB_KEY_PATTERN {BLOB_KEY_PATTERN!r}; "
+        f"it is still enforcing: {stale}"
+    )
 
 
 # --------------------------------------------------------------------------- AC3
@@ -205,7 +368,7 @@ async def test_no_repository_call_returns_a_sqlalchemy_object(session: AsyncSess
         created = await guides.create(guide)
         # `replace` is the one public method that returns nothing, so it is exercised
         # here for its side effect and excluded from the value check below.
-        await stage_output.replace(guide.id, GuideStatus.RASTERIZED, [page])
+        await stage_output.replace(guide.id, GuideStatus.RASTERIZED, StageOutput(rows=[page]))
         results = [
             created,
             await guides.get(guide.id),
@@ -279,12 +442,14 @@ async def test_deleting_a_guide_cascades_to_every_child_table(session: AsyncSess
     async with session.begin():
         await GuideRepository(session).create(guide)
         stage_output = StageOutputRepository(session)
-        await stage_output.replace(guide.id, GuideStatus.RASTERIZED, [page])
-        await stage_output.replace(guide.id, GuideStatus.LAID_OUT, [region])
+        await stage_output.replace(guide.id, GuideStatus.RASTERIZED, StageOutput(rows=[page]))
+        await stage_output.replace(guide.id, GuideStatus.LAID_OUT, StageOutput(rows=[region]))
         await stage_output.replace(
-            guide.id, GuideStatus.SEGMENTED, [_step(guide.id, 1, [region.id])]
+            guide.id, GuideStatus.SEGMENTED, StageOutput(rows=[_step(guide.id, 1, [region.id])])
         )
-        await stage_output.replace(guide.id, GuideStatus.ENRICHED, [_part(guide.id)])
+        await stage_output.replace(
+            guide.id, GuideStatus.ENRICHED, StageOutput(rows=[_part(guide.id)])
+        )
         session.add(
             GuideVersionRow(
                 id=uuid.uuid4(), guide_id=guide.id, version_number=1, published_at=datetime.now(UTC)
@@ -319,31 +484,160 @@ async def test_deleting_a_guide_cascades_to_every_child_table(session: AsyncSess
 # --------------------------------------------------------------------------- AC4 / D-007
 
 
+@pytest.mark.parametrize("stage", sorted(STAGE_OUTPUT_ROWS))
 async def test_replacing_one_stage_output_leaves_every_other_stage_intact(
-    session: AsyncSession,
+    session: AsyncSession, stage: GuideStatus
 ) -> None:
-    """AC4/D-007. Re-running a stage replaces that stage's rows and nothing else."""
+    """AC4/D-007/D-019, over all four stages rather than the one that cannot fail.
+
+    This ran only against SEGMENTED, whose table is the only one with no dependent rows,
+    so the single case it picked was the only case incapable of failing (M1 H1). Three of
+    the four now assert what D-007 says: a stage replaces its own rows and nothing else.
+    The fourth asserts what D-019 amended it to -- replacing RASTERIZED's pages takes
+    LAID_OUT's regions with them through `ON DELETE CASCADE`, deliberately, because a
+    region that outlived a re-rasterization would describe an image that has changed. The
+    runner's half of that amendment, the successor job that rebuilds the layout, is
+    asserted in `test_pipeline.py`; nothing here enqueues anything.
+    """
     guide = _guide()
     page = _page(guide.id)
     region = _region(page.id)
+    step = _step(guide.id, 1, [region.id])
     part = _part(guide.id)
+    seeded: dict[GuideStatus, list[Any]] = {
+        GuideStatus.RASTERIZED: [page],
+        GuideStatus.LAID_OUT: [region],
+        GuideStatus.SEGMENTED: [step],
+        GuideStatus.ENRICHED: [part],
+    }
+    replacement: dict[GuideStatus, list[Any]] = {
+        GuideStatus.RASTERIZED: [_page(guide.id, 1), _page(guide.id, 2)],
+        # Regions and parts come back ordered by id, which is random here, so the
+        # expected list is put in that order rather than the assertion being loosened.
+        GuideStatus.LAID_OUT: sorted([_region(page.id), _region(page.id)], key=lambda r: r.id),
+        GuideStatus.SEGMENTED: [_step(guide.id, 1), _step(guide.id, 2)],
+        GuideStatus.ENRICHED: sorted(
+            [_part(guide.id, "cam lock"), _part(guide.id, "dowel")], key=lambda r: r.id
+        ),
+    }
+    readers = {
+        GuideStatus.RASTERIZED: StageOutputRepository.list_pages,
+        GuideStatus.LAID_OUT: StageOutputRepository.list_regions,
+        GuideStatus.SEGMENTED: StageOutputRepository.list_steps,
+        GuideStatus.ENRICHED: StageOutputRepository.list_parts,
+    }
+
     stage_output = StageOutputRepository(session)
     async with session.begin():
         await GuideRepository(session).create(guide)
-        await stage_output.replace(guide.id, GuideStatus.RASTERIZED, [page])
-        await stage_output.replace(guide.id, GuideStatus.LAID_OUT, [region])
-        await stage_output.replace(guide.id, GuideStatus.SEGMENTED, [_step(guide.id, 1)])
-        await stage_output.replace(guide.id, GuideStatus.ENRICHED, [part])
-
-    replacement = [_step(guide.id, 1), _step(guide.id, 2)]
-    async with session.begin():
-        await stage_output.replace(guide.id, GuideStatus.SEGMENTED, replacement)
+        for seeded_stage, rows in seeded.items():
+            await stage_output.replace(guide.id, seeded_stage, StageOutput(rows=rows))
 
     async with session.begin():
-        assert await stage_output.list_steps(guide.id) == replacement
-        assert await stage_output.list_pages(guide.id) == [page]
-        assert await stage_output.list_regions(guide.id) == [region]
-        assert await stage_output.list_parts(guide.id) == [part]
+        await stage_output.replace(guide.id, stage, StageOutput(rows=replacement[stage]))
+
+    # D-019: pages are the only output anything else depends on, and the dependant is
+    # LAID_OUT's regions. Everything else is expected to survive untouched.
+    expected = dict(seeded)
+    expected[stage] = replacement[stage]
+    if stage is GuideStatus.RASTERIZED:
+        expected[GuideStatus.LAID_OUT] = []
+
+    async with session.begin():
+        for other, rows in expected.items():
+            assert await readers[other](stage_output, guide.id) == rows, (
+                f"replacing {stage.value} left {other.value} holding the wrong rows"
+            )
+
+
+async def test_a_patch_rewrites_a_field_on_an_earlier_stages_row(session: AsyncSession) -> None:
+    """D-018's second half: an output that is a field, not a row.
+
+    `replace` resets every field the patches name before applying them, across the whole
+    guide, so a second run that patches fewer rows cannot leave the first run's values
+    standing beside its own.
+    """
+    guide = _guide()
+    first = _step(guide.id, 1)
+    second = _step(guide.id, 2)
+    stage_output = StageOutputRepository(session)
+    async with session.begin():
+        await GuideRepository(session).create(guide)
+        await stage_output.replace(
+            guide.id, GuideStatus.SEGMENTED, StageOutput(rows=[first, second])
+        )
+        await stage_output.replace(
+            guide.id,
+            GuideStatus.ENRICHED,
+            StageOutput(
+                rows=[_part(guide.id)],
+                patches=[
+                    RowPatch(target=Step, row_id=row.id, fields={"instruction_text": "run 1"})
+                    for row in (first, second)
+                ],
+            ),
+        )
+    async with session.begin():
+        assert [s.instruction_text for s in await stage_output.list_steps(guide.id)] == [
+            "run 1",
+            "run 1",
+        ]
+
+    async with session.begin():
+        await stage_output.replace(
+            guide.id,
+            GuideStatus.ENRICHED,
+            StageOutput(
+                rows=[_part(guide.id)],
+                patches=[
+                    RowPatch(target=Step, row_id=first.id, fields={"instruction_text": "run 2"})
+                ],
+            ),
+        )
+    async with session.begin():
+        assert [s.instruction_text for s in await stage_output.list_steps(guide.id)] == [
+            "run 2",
+            None,
+        ], "a narrower re-run left the previous run's text on the row it no longer patches"
+
+
+async def test_a_patch_that_matches_no_row_raises(session: AsyncSession) -> None:
+    """A stage whose enrichment landed nowhere must not report success (B-009's rule)."""
+    guide = _guide()
+    stage_output = StageOutputRepository(session)
+    async with session.begin():
+        await GuideRepository(session).create(guide)
+    with pytest.raises(ValueError, match="matched no row"):
+        async with session.begin():
+            await stage_output.replace(
+                guide.id,
+                GuideStatus.ENRICHED,
+                StageOutput(
+                    patches=[
+                        RowPatch(target=Step, row_id=uuid.uuid4(), fields={"instruction_text": "x"})
+                    ]
+                ),
+            )
+
+
+async def test_a_patch_may_not_name_a_field_that_cannot_be_reset(session: AsyncSession) -> None:
+    """`replace` resets what the patches name, so the field must have an absent value.
+
+    A non-nullable column has none (D-014.4), so patching one would make the reset either
+    a lie or an IntegrityError at a statement far from the stage that caused it.
+    """
+    guide = _guide()
+    async with session.begin():
+        await GuideRepository(session).create(guide)
+    with pytest.raises(ValueError, match="not nullable"):
+        async with session.begin():
+            await StageOutputRepository(session).replace(
+                guide.id,
+                GuideStatus.ENRICHED,
+                StageOutput(
+                    patches=[RowPatch(target=Step, row_id=uuid.uuid4(), fields={"ordinal": 9})]
+                ),
+            )
 
 
 async def test_rerunning_a_stage_with_identical_ids_overwrites_the_previous_rows(
@@ -365,11 +659,11 @@ async def test_rerunning_a_stage_with_identical_ids_overwrites_the_previous_rows
 
     async with session.begin():
         await GuideRepository(session).create(guide)
-        await stage_output.replace(guide.id, GuideStatus.SEGMENTED, [first])
+        await stage_output.replace(guide.id, GuideStatus.SEGMENTED, StageOutput(rows=[first]))
     async with session.begin():
         assert await stage_output.list_steps(guide.id) == [first]
     async with session.begin():
-        await stage_output.replace(guide.id, GuideStatus.SEGMENTED, [second])
+        await stage_output.replace(guide.id, GuideStatus.SEGMENTED, StageOutput(rows=[second]))
 
     async with session.begin():
         assert await stage_output.list_steps(guide.id) == [second]
@@ -383,11 +677,15 @@ async def test_stage_replacement_is_scoped_to_one_guide(session: AsyncSession) -
     async with session.begin():
         await GuideRepository(session).create(mine)
         await GuideRepository(session).create(theirs)
-        await stage_output.replace(mine.id, GuideStatus.SEGMENTED, [_step(mine.id, 1)])
-        await stage_output.replace(theirs.id, GuideStatus.SEGMENTED, [_step(theirs.id, 1)])
+        await stage_output.replace(
+            mine.id, GuideStatus.SEGMENTED, StageOutput(rows=[_step(mine.id, 1)])
+        )
+        await stage_output.replace(
+            theirs.id, GuideStatus.SEGMENTED, StageOutput(rows=[_step(theirs.id, 1)])
+        )
 
     async with session.begin():
-        await stage_output.replace(mine.id, GuideStatus.SEGMENTED, [])
+        await stage_output.replace(mine.id, GuideStatus.SEGMENTED, StageOutput())
 
     async with session.begin():
         assert await stage_output.list_steps(mine.id) == []
@@ -407,11 +705,13 @@ async def test_a_rolled_back_replacement_leaves_the_previous_output_in_place(
     stage_output = StageOutputRepository(session)
     async with session.begin():
         await GuideRepository(session).create(guide)
-        await stage_output.replace(guide.id, GuideStatus.SEGMENTED, [original])
+        await stage_output.replace(guide.id, GuideStatus.SEGMENTED, StageOutput(rows=[original]))
 
     with pytest.raises(RuntimeError, match="stage blew up"):
         async with session.begin():
-            await stage_output.replace(guide.id, GuideStatus.SEGMENTED, [_step(guide.id, 2)])
+            await stage_output.replace(
+                guide.id, GuideStatus.SEGMENTED, StageOutput(rows=[_step(guide.id, 2)])
+            )
             raise RuntimeError("stage blew up")
 
     async with session.begin():
@@ -426,7 +726,9 @@ async def test_replace_rejects_a_stage_that_produces_no_rows(session: AsyncSessi
     """
     with pytest.raises(ValueError, match="PUBLISHED"):
         async with session.begin():
-            await StageOutputRepository(session).replace(uuid.uuid4(), GuideStatus.PUBLISHED, [])
+            await StageOutputRepository(session).replace(
+                uuid.uuid4(), GuideStatus.PUBLISHED, StageOutput()
+            )
 
 
 async def test_replace_rejects_a_row_the_stage_does_not_produce(session: AsyncSession) -> None:
@@ -437,7 +739,7 @@ async def test_replace_rejects_a_row_the_stage_does_not_produce(session: AsyncSe
     with pytest.raises(TypeError, match="Part"):
         async with session.begin():
             await StageOutputRepository(session).replace(
-                guide.id, GuideStatus.SEGMENTED, [_part(guide.id)]
+                guide.id, GuideStatus.SEGMENTED, StageOutput(rows=[_part(guide.id)])
             )
 
 

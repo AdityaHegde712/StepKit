@@ -30,7 +30,7 @@ from __future__ import annotations
 import re
 import traceback
 import uuid
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
 from pathlib import PurePath
 from typing import Final
@@ -40,7 +40,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from stepkit_core.clock import utc_now
 from stepkit_core.domain import Guide, GuideStatus
 from stepkit_core.pipeline.stages import STAGE_SUCCESSOR
-from stepkit_core.pipeline.transitions import IllegalTransition, check_job_target, check_transition
+from stepkit_core.pipeline.transitions import IllegalTransition, check_job_target
 from stepkit_core.ports import JobRecord
 from stepkit_core.store.models import STAGE_OUTPUT_ROWS
 from stepkit_core.store.queue import PostgresJobQueue
@@ -57,7 +57,12 @@ __all__ = ["StageFailed", "StageFn", "StageRunner", "enqueue_stage", "summarise_
 #: can read what the stages before it wrote (P0-09 assembles from exactly that), while
 #: still writing only through the runner -- which is what keeps D-007's replace-and-insert
 #: inside the runner's transaction instead of in each stage's hands.
-type StageFn = Callable[[Guide, StageOutputRepository], Awaitable[Sequence[StageOutput]]]
+#:
+#: A stage *returns* its whole output and writes none of it (D-018). One `StageOutput`
+#: carries both halves -- new rows, and fields patched onto rows an earlier stage made --
+#: because a bare row sequence has no slot for the second, which is what made ENRICHED
+#: unable to succeed (M1 C1).
+type StageFn = Callable[[Guide, StageOutputRepository], Awaitable[StageOutput]]
 
 #: Mirrors `Guide.last_error`'s `max_length` (D-014.3). Not imported, because the domain
 #: states it as a `Field` constraint rather than a constant; the test asserts a real
@@ -151,7 +156,13 @@ def summarise_failure(exc: BaseException) -> str:
         seen.add(id(current))
         prefix = "" if not described else "caused by "
         described.append(prefix + _describe(current))
-        current = current.__cause__ or current.__context__
+        # `__suppress_context__` is the author's statement that the context must not
+        # travel -- `raise X from None` leaves `__context__` populated, so reading it
+        # unconditionally republishes exactly the exception that was hidden, into a
+        # column that reaches an API response (D-017.4, M1 I1).
+        current = current.__cause__ or (
+            None if current.__suppress_context__ else current.__context__
+        )
     return _clip("\n".join(described), LAST_ERROR_LIMIT)
 
 
@@ -242,20 +253,45 @@ class StageRunner:
                 guide = await self._guides.get(guide_id)
                 if guide is None:
                     raise GuideNotFoundError(str(guide_id))
-                check_transition(guide.status, stage)
+                # `check_job_target`, not `check_transition` (M1 I3). `DRAFTED ->
+                # PUBLISHED` is a legal *transition* and an illegal *stage*: publishing
+                # is a human approval (D-017.2). Validated with the narrower of the two,
+                # a registered PUBLISHED stage would pass here, miss `STAGE_SUCCESSOR`
+                # with a `KeyError`, and drive a healthy DRAFTED guide to FAILED -- the
+                # opposite of what this method's own docstring promises.
+                check_job_target(guide.status, stage)
 
-                rows = await stage_fn(guide, self._outputs)
+                output = await stage_fn(guide, self._outputs)
                 if stage in STAGE_OUTPUT_ROWS:
-                    await self._outputs.replace(guide_id, stage, rows)
-                elif rows:
+                    await self._outputs.replace(guide_id, stage, output)
+                elif output.rows or output.patches:
                     raise ValueError(
-                        f"{stage.value} owns no table, so the {len(rows)} rows it returned "
-                        "would be dropped silently"
+                        f"{stage.value} owns no table, so the {len(output.rows)} rows and "
+                        f"{len(output.patches)} patches it returned would be dropped silently"
                     )
 
                 # Before the status write, deliberately. Either ordering is atomic, but
                 # this one makes the AC5 negative control able to fail: a test that breaks
-                # the status write can then observe whether the job insert survived.
+                # the status write can then observe whether the job insert survived. The
+                # ordering is pinned by `test_nothing_commits_when_the_enqueue_explodes`,
+                # which records the two calls and asserts the enqueue came first.
+                #
+                # **This is also the D-019 rebuild.** A re-run invalidates everything
+                # downstream of it -- replacing RASTERIZED's pages cascades LAID_OUT's
+                # regions away -- so the guide must not be left with a hole its status
+                # does not advertise. Enqueuing the successor is what rebuilds it, and it
+                # rebuilds the whole chain, one hop per run: each stage enqueues its own
+                # successor on the way through, and a guide that was at DRAFTED walks back
+                # up to DRAFTED unattended.
+                #
+                # Enqueuing the rest of the chain here instead was rejected. `STAGE_
+                # SUCCESSOR` gives the walk, but the jobs it would produce are not legal
+                # targets yet: a SEGMENTED job claimed while the guide is still at
+                # RASTERIZED raises `IllegalTransition`, which fails the job, and
+                # `MAX_ATTEMPTS` is 3 with a ten-second ceiling on the backoff -- so the
+                # far end of the chain reaches `DEAD` before the near end has run, and
+                # the guide stalls short of where it was. That is the hole D-019 exists
+                # to close, reintroduced by the eager version of its own fix.
                 successor = STAGE_SUCCESSOR[stage]
                 if successor is not None:
                     await _checked_enqueue(self._queue, stage, guide_id, successor)
