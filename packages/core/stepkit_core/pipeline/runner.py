@@ -39,6 +39,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from stepkit_core.clock import utc_now
 from stepkit_core.domain import Guide, GuideStatus
+from stepkit_core.errors import is_user_facing
 from stepkit_core.pipeline.stages import STAGE_SUCCESSOR
 from stepkit_core.pipeline.transitions import IllegalTransition, check_job_target
 from stepkit_core.ports import JobRecord
@@ -143,7 +144,13 @@ def summarise_failure(exc: BaseException) -> str:
 
     * names the exception type, its message and the function that raised;
     * carries the chained cause, because a stage's real reason is usually one
-      `raise ... from` down;
+      `raise ... from` down -- **unless the exception marks itself user-facing**
+      (`stepkit_core.errors`), in which case its own message is the whole of what a
+      reader should be told and the walk stops there. An adapter that wraps a parser
+      has the parser's type, version-specific frames and internal codes one `__cause__`
+      down, and this column reaches an unauthenticated viewer; that is a fingerprinting
+      primitive, not a diagnosis. `__cause__` is untouched, so a local log handler still
+      sees everything;
     * contains no connection string and no absolute filesystem path;
     * fits `Guide.last_error`, proven by assigning the result to a real `Guide` rather
       than by measuring the string -- a truncation error there is the signal that
@@ -156,6 +163,10 @@ def summarise_failure(exc: BaseException) -> str:
         seen.add(id(current))
         prefix = "" if not described else "caused by "
         described.append(prefix + _describe(current))
+        # The author of a user-facing exception has already decided what this failure is
+        # permitted to say. Anything below it is the implementation it was raised to hide.
+        if is_user_facing(current):
+            break
         # `__suppress_context__` is the author's statement that the context must not
         # travel -- `raise X from None` leaves `__context__` populated, so reading it
         # unconditionally republishes exactly the exception that was hidden, into a

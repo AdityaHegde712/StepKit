@@ -269,3 +269,27 @@ Cap entries at ~25 lines.
 +    assert not isinstance(STAGE_SUCCESSOR, MutableMapping), type(STAGE_SUCCESSOR)
 ```
 `packages/core/tests/test_pipeline.py:159`
+
+---
+
+### B-013 — A pre-flight read inside a `try` that only had a `finally`  [phase 0 / task P0-07]
+
+| Field | Detail |
+| :--- | :--- |
+| **Symptom** | A 238-byte PDF whose page tree is empty but declares `/Count 9999999` opens cleanly, and `document.page_count` then raises `RuntimeError: code=7: Invalid number of pages`. It escaped `ingest` untranslated: `pytest.raises(UnprocessablePdf)` failed with `RuntimeError: code=7: Invalid number of pages` at `pymupdf/extra.py:125`. AC3 — "an encrypted, corrupt, or zero-page PDF raises `UnprocessablePdf` ... it does not crash the worker" — was false for every structurally-broken-but-openable document. |
+| **Root Cause** | `_open` was given a translation seam (`except _LIBRARY_ERRORS as exc: raise UnprocessablePdf(...) from exc`) because opening is the step that was *expected* to fail. The two reads immediately after it — `document.needs_pass` and `document.page_count` — sat inside a bare `try:` / `finally: document.close()`, which reads like protection and is none: a `finally` closes the document and re-raises whatever came out. The reasoning error was treating "the document opened" as "the document parsed". MuPDF opens lazily, so the page tree is not walked until something asks about it, and `page_count` is the first thing that does. None of the three AC3 fixtures could show this: a corrupt file dies in `open`, an encrypted one answers `needs_pass` honestly, and a zero-page one has a page tree that is empty and *says so*. All three fixtures were derived from AC3's own wording, which is B-007 recurring — a probe set drawn from the claim rather than from where the claim could be false. |
+| **Fix** | The pre-flight reads go through the same seam `_open` uses, and `page_count` is read **once** into a local — it was read twice, and a property that can raise is also a property that can disagree with itself across two reads. A fourth fixture, `build_bad_page_count_pdf`, is authored in-process at ~240 bytes (D-010/AC5 untouched) and added to the existing `MALFORMED` parameterisation, so both AC3 tests cover it without either being rewritten. Catching `Exception` around the whole body was rejected for the reason `_LIBRARY_ERRORS` is spelled out at all: it would swallow an `AssertionError` raised by a test probe inside the render seam, turning a red probe green. |
+| **Generalizable Rule** | A `try` whose only clause is `finally` protects the *resource*, never the *caller*: it changes nothing about what escapes. When an adapter owns a translation seam for a library, every read of that library's objects belongs inside it — not only the call that was expected to fail. Lazy parsers move the failure to the first property access, so the boundary is the whole span the handle is alive, not the constructor. |
+
+```diff
+-            if document.needs_pass:
+-                raise UnprocessablePdf(ENCRYPTED_MESSAGE)
+-            if document.page_count == 0:
+-                raise UnprocessablePdf(EMPTY_MESSAGE)
++            try:
++                encrypted = bool(document.needs_pass)
++                page_count = int(document.page_count)
++            except _LIBRARY_ERRORS as exc:
++                raise UnprocessablePdf(CORRUPT_MESSAGE) from exc
+```
+`packages/core/stepkit_core/adapters/ingest/pdf.py:260`
