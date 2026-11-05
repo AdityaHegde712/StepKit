@@ -96,6 +96,8 @@ files = [
     "worker/stepkit_worker",
     "tests",
     "packages/core/tests",
+    "apps/api/tests",
+    "conftest.py",
 ]
 
 # One per-module override, added alongside the import that needs it (B-005's rule).

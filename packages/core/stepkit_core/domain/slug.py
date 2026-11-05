@@ -14,4 +14,32 @@ variants are all excluded here so no consumer has to remember to exclude them.
 
 from __future__ import annotations
 
+import secrets
+
 PUBLIC_SLUG_PATTERN = r"^[a-z0-9]{8,32}$"
+
+
+__all__ = ["PUBLIC_SLUG_PATTERN", "SLUG_ALPHABET", "SLUG_LENGTH", "generate_public_slug"]
+
+#: Exactly the charset `PUBLIC_SLUG_PATTERN` admits, so a generated slug cannot fail the
+#: validator that every consumer of this value relies on.
+SLUG_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
+
+#: 16 characters over a 36-symbol alphabet is log2(36) * 16 = 82.7 bits, comfortably past
+#: the 64 the QR task requires (P0-14 AC2) and short enough to read off a printed label.
+SLUG_LENGTH = 16
+
+
+def generate_public_slug() -> str:
+    """A fresh public slug. Unguessable, and unrelated to the guide's id.
+
+    `secrets`, never `random`: this string is the only thing standing between an
+    anonymous reader and a guide, because D-001 puts no authentication in front of
+    `/g/{slug}`. A slug derived from the guide id -- or drawn from a seeded PRNG -- makes
+    the whole corpus enumerable from one published guide.
+
+    **It lives here rather than in P0-14 because P0-10 needs one first.** `Guide.public_slug`
+    is required (D-014.3) and the upload endpoint is the first caller that has to mint
+    one; TASKS P0-14 note 2a names this move and leaves the QR rendering behind.
+    """
+    return "".join(secrets.choice(SLUG_ALPHABET) for _ in range(SLUG_LENGTH))

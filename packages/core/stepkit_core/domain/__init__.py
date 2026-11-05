@@ -31,12 +31,14 @@ from .guide import Guide, GuideVersion
 from .page import PAGE_CONTENT_TYPE, Page
 from .part import Part
 from .region import Region
+from .slug import PUBLIC_SLUG_PATTERN, generate_public_slug
 from .step import NOT_YET_ENRICHED, Step
 
 __all__ = [
     "BLOB_KEY_PATTERN",
     "NOT_YET_ENRICHED",
     "PAGE_CONTENT_TYPE",
+    "PUBLIC_SLUG_PATTERN",
     "BBox",
     "DocumentPart",
     "DocumentStep",
@@ -49,4 +51,5 @@ __all__ = [
     "Region",
     "RegionKind",
     "Step",
+    "generate_public_slug",
 ]

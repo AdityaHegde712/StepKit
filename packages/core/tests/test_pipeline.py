@@ -38,6 +38,7 @@ from stepkit_core.pipeline.runner import (
     StageFn,
     StageRunner,
     enqueue_stage,
+    publishable_summary,
     summarise_failure,
 )
 from stepkit_core.pipeline.stages import FIRST_STAGE, STAGE_SUCCESSOR, STAGE_TARGETS
@@ -458,6 +459,210 @@ def test_the_summary_omits_a_context_the_author_suppressed() -> None:
     assert "outer" in summary, summary
     assert "ValueError" not in summary, summary
     assert "pw@h" not in summary, summary
+
+
+# ---------------------------------------------------------------------------
+# SEC1 / SEC2 -- what may be *published*, probed from the threat and not from the
+# implementation (L-003). Every message below is a shape `_redact`'s two regexes were
+# never written against: a `host:port` tuple is not a URL and not a path, a libpq
+# keyword DSN carries no scheme, a UNC path has no drive letter, and SQLAlchemy's and
+# pydantic's own `__str__` append the statement, the bound parameters and the offending
+# input to any message they are asked for.
+# ---------------------------------------------------------------------------
+
+
+class LookalikeOperationalError(RuntimeError):
+    """`str()` shaped exactly as SQLAlchemy's `StatementError.__str__` builds it.
+
+    Reproduced rather than imported so the probe states the threat in full and does not
+    move the day SQLAlchemy reformats it. The point is the *shape* a `__str__` is free to
+    append, which no denylist can enumerate in advance.
+    """
+
+
+#: Keyed by the author who produces the shape, so a failure names what got through.
+HOSTILE_MESSAGES: Mapping[str, str] = {
+    "sqlalchemy statement error": (
+        "(ConnectionRefusedError) [Errno 111] Connect call failed ('10.1.2.3', 5432)\n"
+        "[SQL: INSERT INTO guides (id, source_filename) VALUES ($1, $2)]\n"
+        "[parameters: {'source_filename': 'another-uploaders-secret-manual.pdf'}]"
+    ),
+    "libpq keyword dsn": (
+        "connection failed: host=db.internal port=5432 user=stepkit password=hunter2"
+    ),
+    "unc path": r"\\fileserver\deploy\stepkit\secrets\service-account.json is missing",
+    "pydantic validation error": (
+        "1 validation error for Step\nordinal\n  Input should be greater than 0 "
+        "[type=greater_than, input_value='DROP TABLE guides --', input_type=str]\n"
+        "For further information visit https://errors.pydantic.dev/2.9/v/greater_than"
+    ),
+    "control characters and ansi escapes": (
+        "failed\x1b[31m\r\n2026-11-04 INFO forged log line\x00trailing"
+    ),
+}
+
+#: Every needle is a secret, another uploader's datum, a schema fact, a deployment fact
+#: or a terminal-control primitive. None of them may reach an anonymous client.
+FORBIDDEN_IN_A_PUBLISHED_FAILURE = (
+    "10.1.2.3",
+    "5432",
+    "INSERT INTO",
+    "another-uploaders-secret-manual",
+    "hunter2",
+    "db.internal",
+    "fileserver",
+    "service-account",
+    "DROP TABLE",
+    "input_value",
+    "forged log line",
+    "\x1b",
+    "\r",
+    "\n",
+    "\x00",
+)
+
+
+@pytest.mark.parametrize("shape", sorted(HOSTILE_MESSAGES))
+def test_an_internal_failure_publishes_only_its_type_and_an_error_id(shape: str) -> None:
+    """SEC1. The published half is *constructed*, never cleaned (L-003's rule).
+
+    `_redact` is a denylist and this is the fourth time that shape has leaked here. The
+    fix is an allowlist: for an exception that does not mark itself user-facing, the only
+    things a stranger is told are the class name and an opaque correlation id.
+
+    Red if `publishable_summary` starts returning the whole stored summary, or if the
+    headline is built by scrubbing `str(exc)` instead of by ignoring it -- every message
+    here is a shape no existing pattern matches.
+    """
+    caught = _raise_through_a_named_frame(LookalikeOperationalError(HOSTILE_MESSAGES[shape]))
+
+    published = publishable_summary(summarise_failure(caught))
+
+    assert published is not None
+    for needle in FORBIDDEN_IN_A_PUBLISHED_FAILURE:
+        assert needle not in published, f"{shape}: {needle!r} reached an anonymous client"
+    assert published.startswith("LookalikeOperationalError ["), published
+    assert "error_id=" in published, published
+
+
+def test_the_published_failure_carries_no_traceback_frame() -> None:
+    """SEC2. Frames stay in the column; they do not reach the route.
+
+    `_describe` emits up to eight `at <basename>:<lineno> in <function>` lines plus the
+    chained types, and the trigger is attacker-chosen on an unauthenticated route, which
+    makes it a CVE-selection fingerprint. Red if the publication boundary is widened back
+    to the stored string.
+    """
+    caught = _raise_through_a_named_frame(BoomError("the rasterizer gave up"))
+    stored = summarise_failure(caught)
+
+    published = publishable_summary(stored)
+
+    assert published is not None
+    assert "  at " not in published, published
+    assert "_raise_through_a_named_frame" not in published, published
+    assert "test_pipeline.py" not in published, published
+    # ...and the operator has lost nothing: the column still carries all of it.
+    assert "  at " in stored and "test_pipeline.py" in stored, stored
+
+
+def test_the_stored_summary_still_diagnoses_what_the_published_one_withholds() -> None:
+    """The negative control: narrowing publication must not narrow `Guide.last_error`.
+
+    Red if the fix is implemented by making `summarise_failure` itself forget the
+    message and the frames -- which would pass every assertion above and destroy the one
+    thing an operator reads over the database.
+    """
+    caught = _raise_through_a_named_frame(
+        LookalikeOperationalError(HOSTILE_MESSAGES["sqlalchemy statement error"])
+    )
+
+    stored = summarise_failure(caught)
+
+    assert "10.1.2.3" in stored, stored
+    assert "INSERT INTO guides" in stored, stored
+    assert "_raise_through_a_named_frame" in stored, stored
+
+
+def test_the_error_id_in_the_published_failure_is_the_one_in_the_stored_summary() -> None:
+    """An operator must be able to walk from the id a reporter quotes to the detail.
+
+    Red if the two halves mint ids independently -- the published id would then name
+    nothing, which is worse than publishing no id at all.
+    """
+    stored = summarise_failure(_raise_through_a_named_frame(BoomError("x")))
+    published = publishable_summary(stored)
+
+    assert published is not None
+    assert published in stored, (published, stored)
+
+
+def test_two_failures_do_not_share_an_error_id() -> None:
+    """Red if the id is a constant or derived only from the exception type."""
+    first = publishable_summary(summarise_failure(_raise_through_a_named_frame(BoomError("x"))))
+    second = publishable_summary(summarise_failure(_raise_through_a_named_frame(BoomError("x"))))
+
+    assert first != second, first
+
+
+def test_a_user_facing_failure_publishes_its_own_sentence() -> None:
+    """D-021.3's half of the allowlist: the author already decided what may be said.
+
+    Red if the allowlist is written as "publish nothing but the type" -- an uploader
+    would then be told `UnprocessablePdf` and nothing about what to do next.
+    """
+
+    class RefusalError(Exception):
+        user_facing = True
+
+    caught = _raise_through_a_named_frame(
+        RefusalError("This file is named like a PDF but does not begin like one.")
+    )
+
+    published = publishable_summary(summarise_failure(caught))
+
+    assert published == "This file is named like a PDF but does not begin like one."
+
+
+def test_a_user_facing_message_is_flattened_to_one_line() -> None:
+    """The published half is line one of the stored summary, so it must *be* one line.
+
+    A user-facing message carrying a newline would otherwise push the rest of its own
+    sentence into the operator-only region -- and, worse, let an author smuggle a frame
+    list into the published half by writing one. Red if the headline is passed through
+    unflattened.
+    """
+
+    class RefusalError(Exception):
+        user_facing = True
+
+    caught = _raise_through_a_named_frame(RefusalError("First line.\n  at secret.py:12 in leak"))
+
+    published = publishable_summary(summarise_failure(caught))
+
+    assert published == "First line. at secret.py:12 in leak"
+    assert "\n" not in published
+
+
+def test_a_user_facing_failure_with_an_empty_message_still_publishes_something() -> None:
+    """Red if an empty sentence publishes an empty string: a reader is then told nothing
+    and has no id to quote, which is the one state worse than either half."""
+
+    class RefusalError(Exception):
+        user_facing = True
+
+    published = publishable_summary(
+        summarise_failure(_raise_through_a_named_frame(RefusalError("  ")))
+    )
+
+    assert published is not None
+    assert published.startswith("RefusalError [")
+    assert "error_id=" in published
+
+
+def test_publishable_summary_of_nothing_is_nothing() -> None:
+    """A healthy guide has no `last_error`, and must not acquire one here."""
+    assert publishable_summary(None) is None
 
 
 # ---------------------------------------------------------------------------

@@ -341,3 +341,23 @@ Cap entries at ~25 lines.
 +            continue
 ```
 `packages/core/stepkit_core/pipeline/draft.py:145`
+
+---
+
+### B-016 — The sanitiser could not see a `host:port` tuple, and the API published it  [phase 0 / task P0-10]
+
+| Field | Detail |
+| :--- | :--- |
+| **Symptom** | `GET /guides/{id}` on a guide whose stage failed with a chained driver error returned, to an anonymous caller: `OperationalError: (ConnectionRefusedError) [Errno 111] Connect call failed ('10.1.2.3', 5432)` followed by `[SQL: INSERT INTO guides (id, source_filename) VALUES ($1, $2)]` and `[parameters: {'source_filename': 'another-uploaders-secret-manual.pdf'}]`, plus eight `at <basename>:<lineno> in <function>` frames. Confirmed against a running service: an upload, a `StageRunner` run whose stage raised that shape, and one `curl` of the status route. The database host, its port, the live statement, another uploader's filename and a frame map, on a route with no authentication in front of it (D-001). |
+| **Root Cause** | `summarise_failure` redacts with `_redact`, which is two regexes: one for anything carrying a URL scheme, one for an absolute path. A `('10.1.2.3', 5432)` tuple is neither, so the function the design relies on could not see it — and `runner.py` persists that output for **any** `Exception`, while `routers/guides.py` published the column verbatim. The real fault is one layer up from the missing pattern: the component is a denylist, so it is only ever as good as the last `__str__` somebody imagined, and `str()` on a SQLAlchemy `StatementError` appends the statement and the bound row values to whatever message it was given. This is the fourth occurrence of that shape in this project (B-007, B-013, B-015, `docs/LESSONS.md` L-003) and the second on this exact function: L-003 recorded "deny by default; construct the string from fields you chose" as the correction, and the correction was not applied — only two more patterns were. |
+| **Fix** | An allowlist at the publication boundary. `summarise_failure` now *constructs* a headline as line one — the author's own sentence for an exception marked `user_facing` (D-021.3), otherwise `type(exc).__name__` plus a generated `error_id` — and `publishable_summary` projects that line out of the stored column for the API to publish. The message, the chain and the frames stay in `Guide.last_error` and in the `logger.error` line the runner writes against the same id, so an operator loses nothing and a reporter quoting an id gets a diagnosis. Adding `[SQL:]` and `[parameters:]` strippers was rejected explicitly: it is a third pattern on a denylist, and the next exception class's `__str__` is always one nobody has imagined yet. The probe is six hostile shapes the redactor was *not* written against — a `host:port` tuple, a libpq keyword DSN, a UNC path, pydantic's `input_value=`, ANSI escapes and a NUL — which is L-003's rule about where a probe must come from, applied this time. |
+| **Generalizable Rule** | Deciding *what may be said* and deciding *what must be removed* are different jobs, and only the first one terminates. If a sanitiser's signature is `str -> str`, it is a denylist whatever its docstring says: it has been handed a string an unknown author wrote and asked to find the bad parts. Give it the exception instead, and have it build the answer out of fields the publisher chose — then an unimagined exception class is quiet by default rather than leaking until somebody writes another regex. |
+
+```diff
+-    described: list[str] = []
++    described: list[str] = [_headline(exc)]
+...
+-        last_error=guide.last_error,
++        last_error=publishable_summary(guide.last_error),
+```
+`packages/core/stepkit_core/pipeline/runner.py:155` · `apps/api/stepkit_api/routers/guides.py:383`

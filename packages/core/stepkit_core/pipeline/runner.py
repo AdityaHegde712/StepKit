@@ -27,6 +27,7 @@ leak before it ever got that far.
 
 from __future__ import annotations
 
+import logging
 import re
 import traceback
 import uuid
@@ -52,7 +53,14 @@ from stepkit_core.store.repositories import (
     StageOutputRepository,
 )
 
-__all__ = ["StageFailed", "StageFn", "StageRunner", "enqueue_stage", "summarise_failure"]
+__all__ = [
+    "StageFailed",
+    "StageFn",
+    "StageRunner",
+    "enqueue_stage",
+    "publishable_summary",
+    "summarise_failure",
+]
 
 #: One stage implementation. The repository is passed in rather than captured so a stage
 #: can read what the stages before it wrote (P0-09 assembles from exactly that), while
@@ -68,6 +76,8 @@ type StageFn = Callable[[Guide, StageOutputRepository], Awaitable[StageOutput]]
 #: Mirrors `Guide.last_error`'s `max_length` (D-014.3). Not imported, because the domain
 #: states it as a `Field` constraint rather than a constant; the test asserts a real
 #: `Guide` accepts what this function produces, so the two cannot drift silently.
+logger = logging.getLogger(__name__)
+
 LAST_ERROR_LIMIT: Final = 2000
 TRUNCATION_MARKER: Final = " ... [truncated]"
 #: Per-exception message budget, so a stage that raises with a 50 KB payload cannot push
@@ -78,6 +88,10 @@ MAX_FRAMES: Final = 8
 #: `__cause__`/`__context__` depth. Three is the whole of "stage -> adapter -> driver".
 MAX_CHAIN: Final = 3
 REDACTED: Final = "[redacted]"
+#: Length of the opaque correlation id published in place of an internal failure's
+#: detail. 48 bits of hex: wide enough that two live failures do not collide, short
+#: enough that a reporter can read it off a screen and quote it.
+ERROR_ID_LENGTH: Final = 12
 
 # Anything with a scheme goes first and whole: a DSN is the likeliest secret on this path
 # (`postgresql+asyncpg://user:password@host/db`), and redacting only the credentials would
@@ -137,8 +151,60 @@ def _describe(exc: BaseException) -> str:
     return "\n".join(lines)
 
 
+def _single_line(text: str) -> str:
+    """Whitespace, including CR, LF, NUL-adjacent control runs and tabs, collapsed to spaces.
+
+    The headline is line one of the stored summary, so it has to *be* one line. Without
+    this, a user-facing message carrying a newline would push half its own sentence into
+    the operator-only region -- and would let an author smuggle anything at all into the
+    published half by writing a newline in front of it.
+    """
+    return " ".join(text.split())
+
+
+def _headline(exc: BaseException) -> str:
+    """The one line of a failure that may reach an anonymous client. An allowlist.
+
+    **Constructed from fields chosen here, never cleaned from `str(exc)`** -- which is
+    the correction L-003 records, applied to the component L-003 is about. `_redact`
+    strips URL schemes and absolute paths and nothing else, so a `host:port` tuple, a
+    libpq keyword DSN, a UNC path, SQLAlchemy's `[SQL:]`/`[parameters:]` tail and
+    pydantic's `input_value=` all walk straight through it -- and `runner` persists the
+    result for *any* `Exception`, on a path an unauthenticated route publishes.
+
+    So there are exactly two cases:
+
+    * the exception marks itself user-facing (`stepkit_core.errors`, D-021.3), meaning
+      its author has already decided the message is the whole of what a reader should be
+      told -- publish that sentence;
+    * anything else -- publish the class name and an opaque `error_id`, and nothing the
+      exception had any hand in writing. The full summary is stored and logged against
+      that id, so an operator handed the id by a reporter can still find the failure.
+
+    Adding `[SQL:]` and `[parameters:]` strippers instead was rejected outright: that is
+    another denylist, and the next exception class's `__str__` is always one nobody has
+    imagined yet.
+    """
+    if is_user_facing(exc):
+        message = _single_line(_clip(_redact(str(exc)), MESSAGE_LIMIT))
+        if message:
+            return message
+        # An empty user-facing sentence tells a reader nothing *and* leaves them no id
+        # to quote, which is the one state worse than either half.
+    return f"{type(exc).__name__} [error_id={uuid.uuid4().hex[:ERROR_ID_LENGTH]}]"
+
+
 def summarise_failure(exc: BaseException) -> str:
     """A sanitised, bounded account of `exc` for `Guide.last_error` (AC4, D-014.3).
+
+    **Line one is the headline, and it is the only line fit to publish (SEC1/SEC2).**
+    `_headline` constructs it from fields chosen here -- the author's own sentence for a
+    user-facing exception, otherwise the class name and an opaque `error_id`. Everything
+    below it is for an operator reading `Guide.last_error` over the database or reading
+    the log line the runner writes against that same id, and `publishable_summary` is
+    what the HTTP edge projects out of the column. Keeping the detail *stored* and
+    narrowing what is *published* is deliberate: the alternative loses the diagnosis to
+    gain nothing, since the column is not the thing an anonymous caller reads.
 
     Guarantees, each of which has its own probe in `test_pipeline.py`:
 
@@ -156,12 +222,14 @@ def summarise_failure(exc: BaseException) -> str:
       than by measuring the string -- a truncation error there is the signal that
       somebody wrote `repr(exc)` instead of calling this.
     """
-    described: list[str] = []
+    described: list[str] = [_headline(exc)]
     seen: set[int] = set()
     current: BaseException | None = exc
-    while current is not None and len(described) < MAX_CHAIN and id(current) not in seen:
+    chained = 0
+    while current is not None and chained < MAX_CHAIN and id(current) not in seen:
         seen.add(id(current))
-        prefix = "" if not described else "caused by "
+        prefix = "" if chained == 0 else "caused by "
+        chained += 1
         described.append(prefix + _describe(current))
         # The author of a user-facing exception has already decided what this failure is
         # permitted to say. Anything below it is the implementation it was raised to hide.
@@ -175,6 +243,23 @@ def summarise_failure(exc: BaseException) -> str:
             None if current.__suppress_context__ else current.__context__
         )
     return _clip("\n".join(described), LAST_ERROR_LIMIT)
+
+
+def publishable_summary(stored: str | None) -> str | None:
+    """The part of a stored `Guide.last_error` an anonymous client may be shown (SEC1/SEC2).
+
+    The headline `summarise_failure` *constructed* is the first line of what it stored,
+    so the projection is a line split and never a pattern pass. That is the whole point:
+    a second regex over the rest of the column would be a fourth denylist on the value
+    three denylists have already leaked (L-003), and it would be guessing at a string
+    whose author is an exception class nobody here has seen.
+
+    Returns `None` for a guide that has not failed, so a healthy guide cannot acquire an
+    error here.
+    """
+    if stored is None:
+        return None
+    return stored.split("\n", 1)[0].strip() or None
 
 
 async def _checked_enqueue(
@@ -322,6 +407,12 @@ class StageRunner:
             raise
         except Exception as exc:
             summary = summarise_failure(exc)
+            # The whole summary, against the `error_id` its first line carries, so the
+            # detail SEC1 stopped publishing is still one search away for an operator.
+            # `exc_info` as well, because the log sink is local and loses nothing.
+            logger.error(
+                "stage %s failed for guide %s: %s", stage.value, guide_id, summary, exc_info=exc
+            )
             # A second transaction on purpose: the first one rolled back, which is what
             # leaves the previous stage's output intact (AC4). See the module docstring.
             async with self._session.begin():

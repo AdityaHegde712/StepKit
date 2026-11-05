@@ -43,6 +43,7 @@ by some step.
 from __future__ import annotations
 
 import uuid
+from typing import Final
 
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -70,7 +71,33 @@ from stepkit_core.store.repositories import (
     StageOutputRepository,
 )
 
-__all__ = ["DraftInvalid", "assemble_document", "draft_stage", "publish_guide"]
+__all__ = [
+    "MAX_DOCUMENT_STEPS",
+    "DraftInvalid",
+    "assemble_document",
+    "draft_stage",
+    "publish_guide",
+]
+
+#: The most steps a document this pipeline produced can legitimately have (SEC3).
+#:
+#: `GET /player/{slug}` assembles live rows for a guide that is DRAFTED and not yet
+#: published, on a route a printed QR code points at and nobody authenticates for, so
+#: "how much work can one request ask for" has to have an answer that is not "however
+#: many rows are in the table".
+#:
+#: Derived from `MAX_PAGES` (500, `adapters/ingest/pdf.py`), which is the only thing
+#: upstream that bounds how large a guide can get: four steps per page is well above
+#: anything a Phase 1 segmenter that groups several steps onto one page would produce,
+#: and 2000 steps is already a document no reviewer would approve. It is re-stated here
+#: rather than imported because `pipeline/` may not import `adapters/` (D-015); the
+#: relation is pinned by `test_the_step_ceiling_is_a_multiple_of_the_ingestors_page_ceiling`,
+#: so the two numbers cannot drift silently -- the same device D-025.2 uses for the two
+#: upload bounds.
+#:
+#: A constant and not a setting, for D-021.1's reason: what a deployment will spend on
+#: an anonymous request is a decision with a test, not a knob.
+MAX_DOCUMENT_STEPS: Final = 2000
 
 NO_STEPS_MESSAGE = (
     "This guide has no steps, so there is nothing to show. The manual may have no pages "
@@ -83,6 +110,10 @@ NO_REGIONS_MESSAGE = (
 ORPHANED_REGIONS_MESSAGE = (
     "Step {ordinal} is missing {missing} of the {total} page areas it was built from: "
     "they are no longer part of this guide. Re-run the layout and segmentation stages."
+)
+TOO_MANY_STEPS_MESSAGE = (
+    "This guide has {count} steps, and a guide may have at most {limit}. The "
+    "segmentation stage produced a document no player should be asked to render."
 )
 UNSHOWN_PAGES_MESSAGE = (
     "No step shows these pages: {pages}. Every page of the manual must appear somewhere "
@@ -175,6 +206,15 @@ async def assemble_document(
 
     if not steps:
         raise DraftInvalid(NO_STEPS_MESSAGE)
+    # Before the per-step loop, so an over-sized document costs one comparison rather
+    # than `len(steps)` region lookups and `len(steps)` model validations. This refusal
+    # is also what keeps the bound honest on the *read* path: the player assembles live
+    # rows for an unpublished drafted guide, so a document the pipeline should never
+    # have produced must be unservable as well as unpublishable.
+    if len(steps) > MAX_DOCUMENT_STEPS:
+        raise DraftInvalid(
+            TOO_MANY_STEPS_MESSAGE.format(count=len(steps), limit=MAX_DOCUMENT_STEPS)
+        )
 
     page_by_id = {page.id: page for page in pages}
     region_by_id = {region.id: region for region in regions}

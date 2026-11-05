@@ -1,4 +1,11 @@
-"""Fixtures for the store tests: a real, disposable Postgres (P0-04 AC5).
+"""Fixtures for every suite that needs a real, disposable Postgres (P0-04 AC5).
+
+**Why this file sits at the repository root.** pytest loads a `conftest.py` for a test
+only if it is an *ancestor* of that test's directory. These fixtures were written for
+`packages/core/tests/`, and P0-10 added `apps/api/tests/`, which is not underneath it.
+Copying them would start a second `postgres:16.4-alpine` container per session and
+double the slowest part of the suite; importing one test package from another is worse.
+The root is the one directory that is an ancestor of every entry in `testpaths`.
 
 **Not SQLite, and not skipped.** D-006 claims `SELECT ... FOR UPDATE SKIP LOCKED`, the
 schema uses partial indexes, `CHECK ... ~ '<regex>'` and `ARRAY`, and none of that means
@@ -34,7 +41,7 @@ from stepkit_core.store.session import create_engine, create_session_factory, se
 # dialect-mismatch problem AC5 exists to prevent, one layer up.
 POSTGRES_IMAGE = "postgres:16.4-alpine"
 
-REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
+REPOSITORY_ROOT = Path(__file__).resolve().parent
 ALEMBIC_INI = REPOSITORY_ROOT / "alembic.ini"
 MIGRATIONS_DIR = REPOSITORY_ROOT / "packages" / "core" / "migrations"
 
@@ -138,16 +145,32 @@ def empty_database_dsn(postgres_container: PostgresContainer) -> str:
 
 
 @pytest.fixture(scope="session")
-def migrated_database_url(postgres_container: PostgresContainer) -> str:
+def migrated_database_factory(postgres_container: PostgresContainer) -> Callable[[str], str]:
+    """Make a named, freshly migrated database on the shared container, and return its URL.
+
+    A factory rather than one more fixture per suite: `apps/api/tests` needs a database
+    of its own -- its truncations and the store suite's would otherwise interleave across
+    one schema -- and every suite after it will want the same thing. Each caller names
+    its database, so two suites cannot silently share one.
+    """
+
+    def make(name: str) -> str:
+        asyncio.run(_recreate_database(_admin_dsn(postgres_container), name))
+        url = _url_for(postgres_container, name)
+        _run_alembic(url, "upgrade", "head")
+        return url
+
+    return make
+
+
+@pytest.fixture(scope="session")
+def migrated_database_url(migrated_database_factory: Callable[[str], str]) -> str:
     """The repository tests run against the schema the migration produces, not `create_all`.
 
     Using `metadata.create_all` here would test the models against themselves and leave
     the migration -- the artefact that actually reaches a database -- unexercised.
     """
-    asyncio.run(_recreate_database(_admin_dsn(postgres_container), REPOSITORY_DATABASE))
-    url = _url_for(postgres_container, REPOSITORY_DATABASE)
-    _run_alembic(url, "upgrade", "head")
-    return url
+    return migrated_database_factory(REPOSITORY_DATABASE)
 
 
 @pytest.fixture

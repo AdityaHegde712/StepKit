@@ -21,6 +21,7 @@ from typing import Any, cast
 import pytest
 from pydantic import ValidationError
 
+from stepkit_core.adapters.ingest.pdf import MAX_PAGES
 from stepkit_core.domain import (
     BBox,
     DocumentPart,
@@ -33,7 +34,12 @@ from stepkit_core.domain import (
     RegionKind,
     Step,
 )
-from stepkit_core.pipeline.draft import DraftInvalid, assemble_document, draft_stage
+from stepkit_core.pipeline.draft import (
+    MAX_DOCUMENT_STEPS,
+    DraftInvalid,
+    assemble_document,
+    draft_stage,
+)
 from stepkit_core.ports import BlobRef, BlobStore
 from stepkit_core.store.repositories import StageOutput, StageOutputRepository
 
@@ -593,3 +599,77 @@ async def test_the_draft_stage_assembles_and_therefore_validates() -> None:
     stage = draft_stage(store_for())
     with pytest.raises(DraftInvalid):
         await stage(guide_for(), repository_for(pages, regions_for(pages), []))
+
+
+# --------------------------------------------------------------- SEC3: the step ceiling
+
+
+def _wide_fixture(count: int) -> tuple[list[Page], list[Region], list[Step]]:
+    """`count` pages, one region each, one step each -- Phase 0's shape, made large.
+
+    Built here rather than from `pages_for`, which carries three fixed ids because the
+    golden file pins them. Nothing in this probe is golden.
+    """
+    pages = [
+        Page(
+            guide_id=GUIDE_ID,
+            ordinal=ordinal,
+            width_px=1700,
+            height_px=2200,
+            image_blob_key=f"{ordinal:064x}",
+        )
+        for ordinal in range(1, count + 1)
+    ]
+    regions = [
+        Region(page_id=page.id, kind=RegionKind.DIAGRAM, bbox=BBox(x0=0.0, y0=0.0, x1=1.0, y1=1.0))
+        for page in pages
+    ]
+    steps = [
+        Step(guide_id=GUIDE_ID, ordinal=index + 1, region_ids=[region.id])
+        for index, region in enumerate(regions)
+    ]
+    return pages, regions, steps
+
+
+async def test_a_document_with_more_steps_than_the_bound_is_refused() -> None:
+    """SEC3. `GET /player/{slug}` assembles live rows for an unpublished drafted guide,
+    on an unauthenticated route, with no ceiling on how many rows that is.
+
+    The bound belongs here and not in the handler because a document the pipeline should
+    never have produced must not be servable *or* publishable. Red if the check is
+    removed: the assembler builds every step and the player serves them.
+    """
+    pages, regions, steps = _wide_fixture(MAX_DOCUMENT_STEPS + 1)
+
+    with pytest.raises(DraftInvalid) as caught:
+        await assemble_document(guide_for(), repository_for(pages, regions, steps), store_for())
+
+    assert str(MAX_DOCUMENT_STEPS) in str(caught.value), str(caught.value)
+
+
+async def test_a_document_at_exactly_the_bound_is_accepted() -> None:
+    """The negative control: an off-by-one here refuses a legal guide for ever.
+
+    Red if the comparison is written `>=`.
+    """
+    pages, regions, steps = _wide_fixture(MAX_DOCUMENT_STEPS)
+
+    document = await assemble_document(
+        guide_for(), repository_for(pages, regions, steps), store_for()
+    )
+
+    assert len(document.steps) == MAX_DOCUMENT_STEPS
+
+
+def test_the_step_ceiling_is_a_multiple_of_the_ingestors_page_ceiling() -> None:
+    """The two numbers are stated in two modules and must not drift (D-025.2's rule).
+
+    `pipeline/` may not import `adapters/` (D-015), so `MAX_DOCUMENT_STEPS` cannot be
+    derived from `MAX_PAGES` in the code. The relation is asserted instead, here, where
+    a test may import both: four steps per page is well above anything a Phase 1
+    segmenter that groups several steps onto a page would produce, and far below the
+    unbounded number the route accepted before.
+
+    Red if either constant moves without the other.
+    """
+    assert MAX_DOCUMENT_STEPS == 4 * MAX_PAGES

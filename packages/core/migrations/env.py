@@ -26,7 +26,14 @@ from stepkit_core.store.models import Base
 config = context.config
 
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    # `disable_existing_loggers=False` is not cosmetic. `fileConfig` defaults to True,
+    # which sets `disabled = True` on every logger that already exists and is not named
+    # in `alembic.ini` -- and this module is imported *in process* by the test suite's
+    # migration fixture and by `poe migrate`. So one `alembic upgrade head` silenced
+    # `stepkit_api.routers.guides` and `stepkit_core.pipeline.runner` for the rest of
+    # the run, which is how an upload-refusal probe and a stage-failure log line can
+    # both be green-by-absence. Found while wiring the P0-10 SEC remediation's logging.
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = Base.metadata
 

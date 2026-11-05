@@ -360,6 +360,19 @@ class GuideRepository:
         row = result.scalars().one_or_none()
         return None if row is None else _row_to_guide(row)
 
+    async def get_by_slug(self, public_slug: str) -> Guide | None:
+        """The guide a public slug names, or `None`. What `/player/{slug}` resolves through.
+
+        A separate method and not a `list_by(...)` filter, because the column carries a
+        unique index: one row or none is the only answer there is, and a method returning
+        a list would invite a caller to handle a second one that cannot exist.
+        """
+        result = await self._session.execute(
+            select(GuideRow).where(GuideRow.public_slug == public_slug)
+        )
+        row = result.scalars().one_or_none()
+        return None if row is None else _row_to_guide(row)
+
     async def set_status(
         self, guide_id: uuid.UUID, status: GuideStatus, *, last_error: str | None = None
     ) -> Guide:
