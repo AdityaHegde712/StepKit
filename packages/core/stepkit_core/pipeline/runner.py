@@ -262,6 +262,23 @@ def publishable_summary(stored: str | None) -> str | None:
     return stored.split("\n", 1)[0].strip() or None
 
 
+#: `[error_id=<hex>]`, exactly as `_headline` writes it. Read rather than re-minted: the
+#: id a reporter quotes is the one in the stored column, so anything that wants to join
+#: to it has to take it from there.
+_ERROR_ID = re.compile(rf"\[error_id=([0-9a-f]{{{ERROR_ID_LENGTH}}})\]")
+
+
+def error_id_of(summary: str) -> str | None:
+    """The opaque id in a stored summary's headline, or `None` if it carries none.
+
+    A user-facing failure publishes its author's sentence and mints no id, because there
+    is nothing withheld for an operator to look up. Everything else gets one, and this is
+    how the log line that carries the stack quotes the same id the API published.
+    """
+    found = _ERROR_ID.search(summary.split("\n", 1)[0])
+    return found.group(1) if found else None
+
+
 async def _checked_enqueue(
     queue: PostgresJobQueue, current: GuideStatus, guide_id: uuid.UUID, stage: GuideStatus
 ) -> JobRecord:
@@ -410,8 +427,28 @@ class StageRunner:
             # The whole summary, against the `error_id` its first line carries, so the
             # detail SEC1 stopped publishing is still one search away for an operator.
             # `exc_info` as well, because the log sink is local and loses nothing.
+            #
+            # **The correlation keys are passed explicitly, and this is the line that
+            # most needs them.** `JsonFormatter` emits `guide_id`, `stage`, `job_id` and
+            # `duration_ms` on every record, filling each from `getattr(record, key,
+            # None)` -- so a call site that passes none of them satisfies P0-11 AC4's
+            # shape with four nulls. That was true here: the one line in the project
+            # carrying the exception chain and the `error_id` a reporter quotes was the
+            # one line nothing could be joined to. `error_id` is read out of the stored
+            # summary rather than minted again, so the id in the log, the id in
+            # `guides.last_error` and the id in the API response are one value.
             logger.error(
-                "stage %s failed for guide %s: %s", stage.value, guide_id, summary, exc_info=exc
+                "stage %s failed for guide %s: %s",
+                stage.value,
+                guide_id,
+                summary,
+                exc_info=exc,
+                extra={
+                    "guide_id": guide_id,
+                    "stage": stage.value,
+                    "job_id": None if job is None else job.id,
+                    "error_id": error_id_of(summary),
+                },
             )
             # A second transaction on purpose: the first one rolled back, which is what
             # leaves the previous stage's output intact (AC4). See the module docstring.

@@ -73,7 +73,18 @@ services:
       - pgdata:/var/lib/postgresql/data
     ports:
       # Published so `poe test` and `alembic` can reach the same database from the host.
-      - "5432:5432"
+      #
+      # **Bound to loopback, which is the whole of that requirement.** A bare
+      # `"5432:5432"` publishes on every interface, and this port was observed open on
+      # the machine's LAN address: every guide, every page key and every job row behind
+      # one password, reachable from any other host on a cafe, hotel or shared-office
+      # network. `127.0.0.1:` serves the host tools exactly as well and nothing else at
+      # all.
+      #
+      # The API below is deliberately *not* bound this way -- P0-14 needs a phone on the
+      # LAN to reach it, so its exposure is a requirement rather than an oversight, and
+      # the difference is written down here so the next reader does not "fix" it.
+      - "127.0.0.1:5432:5432"
     healthcheck:
       # `$$` escapes compose's own interpolation, so the shell inside the container
       # expands these from the container's environment. `-d` matters: `pg_isready`
@@ -186,7 +197,25 @@ services:
     # The drain needs time to finish the job in flight. Docker's default is 10s, after
     # which PID 1 is SIGKILLed -- which would leave a row in state `claimed` until the
     # visibility timeout expires, the exact outcome P0-11 AC2 forbids.
-    stop_grace_period: 60s
+    #
+    # **180s, and it is derived rather than guessed.** `loop.py` states that the drain's
+    # worst case is the slowest stage, and the slowest stage this pipeline has is bounded
+    # by `INGEST_TIMEOUT_SECONDS` (120s, D-021.1). At 60s this file and that constant
+    # disagreed by a factor of two, and the uploader picked which of the two was right,
+    # because the uploader picks the page count: a 35 KB, 200-page PDF -- every D-021
+    # bound satisfied -- made `docker stop` hit this wall and SIGKILL the worker, leaving
+    # a job `claimed`, the guide frozen at RECEIVED and no error recorded anywhere.
+    #
+    #     120s  INGEST_TIMEOUT_SECONDS, the ingest stage's own wall clock
+    #    + 40s  one page's render past that deadline: `asyncio.timeout` cannot interrupt
+    #           work already inside `to_thread`, and MAX_PIXELS permits a 40 Mpx page
+    #    + 20s  the stage's commit, `complete`, and the loop's final log line
+    #     ----
+    #     180s
+    #
+    # `tests/test_infra.py` reads this value and the ingest constant and asserts the
+    # relation, so the two halves of one number cannot drift apart again in silence.
+    stop_grace_period: 180s
     restart: unless-stopped
 
   # -------------------------------------------------------------------------

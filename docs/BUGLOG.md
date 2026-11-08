@@ -361,3 +361,53 @@ Cap entries at ~25 lines.
 +        last_error=publishable_summary(guide.last_error),
 ```
 `packages/core/stepkit_core/pipeline/runner.py:155` · `apps/api/stepkit_api/routers/guides.py:383`
+
+---
+
+### B-017 — Four dripping uploads held every slot and `POST /guides` answered nobody else  [phase 0 / task P0-12 / M3 SEC]
+
+| Field | Detail |
+| :--- | :--- |
+| **Symptom** | Against the running stack: four anonymous `Transfer-Encoding: chunked` POSTs that sent a well-formed multipart part header and then one byte per second were **still holding after 45 s**, and a legitimate upload sent three seconds into the attack was refused `503 {"detail":"This service is handling as many uploads as it can. Try again shortly."}`. No size bound fired, no log line named a slow client, and nothing bounded how long the four would have gone on. Four sockets and no credentials take the only write endpoint this service has offline for as long as the attacker cares to hold them. |
+| **Root Cause** | `MAX_CONCURRENT_UPLOADS` is a semaphore over how **many** uploads are in flight, and the constant's own docstring justified the number 4 purely on resident memory — "one upload at the 25 MiB limit is ~50 MiB resident ... four is ~200 MiB". It never asked what happens when a slot is held by a request that never becomes resident bytes. The slot was taken before the body was read, `_bounded_stream` raised only once the ceiling had actually arrived and never because it had not, and uvicorn applies no read timeout to a request body — so nothing in the whole path could observe a request that was making no progress. The number chosen to make the memory bound tight is exactly what makes the availability bound cheap to exhaust: a smaller concurrency limit is a *better* memory bound and a *worse* denial-of-service bound, and one constant was credited with both. |
+| **Fix** | Two bounds, both at the seam that can see what they govern. `_bounded_stream` — the one place each chunk passes through — now requires `received >= MIN_UPLOAD_BYTES_PER_SECOND * (elapsed - grace)` and drives `anext` by hand so every read carries its own `UPLOAD_IDLE_SECONDS`, which catches the body that never starts and therefore never iterates. Both refuse `408` through the existing `_refuse`, with their own reason tokens. `upload_read_timeout_seconds(limit)` wraps the whole read as the backstop for the parser's own work, and is **derived** from the floor rate and `max_upload_bytes` rather than being a second constant: a fixed deadline is one number living in two files, which is the defect logged below this one. A fixed 30 s deadline was rejected for that reason and because, at the committed 25 MiB limit, it refuses any client slower than 7 Mbit/s. |
+| **Generalizable Rule** | A bound on *how many* says nothing about *how long*, and a resource is held for the product of the two. When a limit is justified by one dimension of a cost, name the other dimension out loud and say what holds it — and put the rule where that dimension is observable. Concurrency is visible at the semaphore; progress is only visible where the bytes arrive, so a rule about progress written anywhere else is a rule that cannot fire. |
+
+```diff
+-    received = 0
+-    async for chunk in request.stream():
+-        received += len(chunk)
++    started = time.monotonic()
++    received = 0
++    chunks = request.stream().__aiter__()
++    while True:
++        async with asyncio.timeout(UPLOAD_IDLE_SECONDS):
++            chunk = await anext(chunks)
++        received += len(chunk)
++        if received < MIN_UPLOAD_BYTES_PER_SECOND * (
++            time.monotonic() - started - UPLOAD_READ_GRACE_SECONDS
++        ):
++            raise _UploadTooSlow
+```
+`apps/api/stepkit_api/routers/guides.py:299` · verified: 408 at 2.4 s, concurrent legitimate upload 202 at 0.0 s
+
+---
+
+### B-018 — A 35 KB upload decided whether a restart stranded a job in `claimed`  [phase 0 / task P0-12 / M3 SEC]
+
+| Field | Detail |
+| :--- | :--- |
+| **Symptom** | A self-authored 33,760-byte PDF of 200 pages at 39.8 Mpx each — under `MAX_PAGES`, under `MAX_PIXELS`, so every D-021 guard accepted it — was uploaded, and the worker was stopped mid-ingest. `docker stop` took **60.432 s** and the container exited **137**: it hit the grace wall and PID 1 was SIGKILLed. The last event the worker logged was `worker.signalled`; no `worker.stopped` line was ever written. The job was left `RASTERIZED | claimed | attempts 0` and the guide frozen at `RECEIVED` with **no error recorded anywhere**, for the full five-minute `VISIBILITY_TIMEOUT`. That is verbatim the outcome `worker/stepkit_worker/loop.py` calls "the exact failure shape this project treats as its worst", and the outcome the `stop_grace_period` comment claims to prevent. |
+| **Root Cause** | One number lived in two files that nothing related. `infra/docker-compose.yml` set `stop_grace_period: 60s`; `adapters/ingest/pdf.py` set `INGEST_TIMEOUT_SECONDS = 120.0`; and `loop.py` states in prose that the drain finishes the job it claimed, so its worst case **is** that ingest timeout. The two halves disagreed by a factor of two, and **the uploader picked which half was right**, because the uploader picks the page count. Both files were individually correct and individually reviewed; the relation between them existed only in a docstring, and a contract in a docstring is enforced by nobody. 733 tests related no pair of them, which is why they drifted without a signal. |
+| **Fix** | `stop_grace_period` is raised to `180s` and **derived in the file**: 120 s of `INGEST_TIMEOUT_SECONDS`, plus 40 s for one page's render past that deadline (`asyncio.timeout` cannot interrupt work already inside `to_thread`, and `MAX_PIXELS` permits 40 Mpx), plus 20 s for the commit, the fenced `complete` and the final log line. More importantly the relation is now **assertable**: `tests/test_infra.py` reads the value out of the compose file, imports the ingest constant and requires the grace to exceed it by that margin. Adding a `release` to `ports.JobQueue` so a drain could hand the job back was rejected — that port is locked (D-015), and the trade is logged rather than taken. |
+| **Generalizable Rule** | When one quantity is split across two artefacts in different languages — a YAML timeout and a Python constant, a migration and a model, a Dockerfile and a settings default — the documentation that relates them is not the relation; it is a note about a relation nobody checks. Derive one from the other, or write the test that reads both and asserts the inequality. If neither is possible, the number is not one number and the design should say which half wins. |
+
+```diff
+-    stop_grace_period: 60s
++    stop_grace_period: 180s
++# tests/test_infra.py:
++assert grace >= INGEST_TIMEOUT_SECONDS + DRAIN_MARGIN_SECONDS
+```
+`infra/docker-compose.yml:189` · `tests/test_infra.py` · planted `30s`, red: `assert 30.0 >= (120.0 + 60.0)`
+
+The same stop against the fixed value: **87.510 s**, exit **0**, `worker.stopped` written, the job `RASTERIZED | done` with its successor `LAID_OUT | pending` and nothing left `claimed`. The drain genuinely needed 87 s, which is why 60 s was not merely untidy.

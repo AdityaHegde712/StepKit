@@ -14,9 +14,20 @@
 # Hard stop: a real `.env` must not enter an image layer, where it survives every
 # later `rm` and is readable by anyone who can pull the image. The negation keeps the
 # committed template, which holds placeholders only and is what `.env.example` is for.
+#
+# **The `**/` forms are the rule; the bare ones are kept because they are its root case.**
+# A `.dockerignore` pattern is matched against the whole context-relative path, so `.env`
+# alone binds at the repository root and nowhere else. The build context *is* the
+# repository root (`context: ..`), so a developer's `apps/api/.env` sat beside that
+# service's `pyproject.toml` and went straight into the layer -- demonstrated on an
+# isolated context, where the root file was excluded and the nested one was copied in.
+# A hard stop that only holds at one directory is not a hard stop.
 .env
 .env.*
+**/.env
+**/.env.*
 !.env.example
+!**/.env.example
 
 # --- Host-only toolchain state -----------------------------------------------
 # `.venv` holds Windows executables and absolute host paths; copying it in would both

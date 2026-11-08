@@ -33,6 +33,7 @@ import pytest
 
 import stepkit_api.main
 import stepkit_worker.__main__
+from stepkit_core.adapters.ingest.pdf import INGEST_TIMEOUT_SECONDS
 from stepkit_core.settings import BLOB_STORE_PATH_ENV_VAR, load_settings
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
@@ -323,4 +324,115 @@ def test_the_profiled_web_service_cannot_block_the_default_stack() -> None:
     )
     assert not re.search(r"^\s*web:\s*\n\s*condition:", text, re.MULTILINE), (
         "a service in the default profile depends on `web`"
+    )
+
+
+# --------------------------------------------------------------------------- M3 H2 / M1
+
+
+#: What `docker stop` must allow beyond the ingest stage's own wall clock.
+#:
+#: `INGEST_TIMEOUT_SECONDS` is an `asyncio.timeout` around work that runs in a thread,
+#: and a timeout cannot interrupt a `to_thread` call that is already inside PyMuPDF --
+#: it fires when control comes back. `MAX_PIXELS` permits a 40 Mpx page, so one page's
+#: render is the overrun, and the stage's commit, the fenced `complete` and the loop's
+#: final log line follow it. 40s of render plus 20s of commit is the margin; 120 + 60
+#: is the 180s the compose file carries.
+DRAIN_MARGIN_SECONDS = 60.0
+
+#: Services whose port may be published on every interface, each for a stated reason.
+#: `api` is scanned from a phone on the LAN (P0-14) and `web` is the player that phone
+#: loads; everything else is a host-tooling convenience and belongs on loopback.
+PUBLICLY_BOUND_SERVICES = frozenset({"api", "web"})
+
+#: `- "<publish spec>"` under a service's `ports:` key.
+COMPOSE_PORT = re.compile(r'^      - "([^"]+)"\s*$')
+
+#: A service name at the one indent compose gives them.
+COMPOSE_SERVICE = re.compile(r"^  ([A-Za-z_][A-Za-z0-9_-]*):\s*$")
+
+
+def published_ports() -> list[tuple[str, str]]:
+    """Every `(service, publish spec)` the compose file publishes to the host.
+
+    Text, not YAML, for the reason the module docstring gives. The extractor asserts it
+    found the two mappings this file has always carried before returning, because a
+    hand-rolled parser that quietly matches nothing is the green-by-absence shape this
+    project keeps finding.
+    """
+    service = ""
+    in_ports = False
+    found: list[tuple[str, str]] = []
+    for line in compose_text().splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        header = COMPOSE_SERVICE.match(line)
+        if header:
+            service, in_ports = header.group(1), False
+            continue
+        if re.match(r"^    [A-Za-z_]", line):
+            in_ports = line.strip() == "ports:"
+            continue
+        entry = COMPOSE_PORT.match(line)
+        if in_ports and entry:
+            found.append((service, entry.group(1)))
+    services = {name for name, _ in found}
+    assert {"postgres", "api"} <= services, (
+        f"the compose port extractor found {sorted(services)}; it has stopped finding "
+        "mappings this file has always carried"
+    )
+    return found
+
+
+def test_the_workers_stop_grace_exceeds_the_slowest_stage_it_may_be_draining() -> None:
+    """One number, two files, and the uploader decides which of them is right.
+
+    `worker/stepkit_worker/loop.py` states that a drain finishes the job in flight, so
+    its worst case *is* the slowest stage's bound -- `INGEST_TIMEOUT_SECONDS`. The
+    compose file sets how long `docker stop` waits before SIGKILL. At 60s against 120s
+    those two disagreed by a factor of two, and nothing in the suite related them, which
+    is exactly why they drifted: a 35 KB 200-page PDF (every D-021 bound satisfied) made
+    the stop hit the wall, the worker was killed, and a job was left `claimed` with the
+    guide frozen and no error recorded anywhere -- the outcome `loop.py` calls the worst
+    failure shape this project has, arriving through the door that claims to prevent it.
+
+    Fails if `stop_grace_period` is lowered, or if `INGEST_TIMEOUT_SECONDS` is raised,
+    without the other moving with it.
+    """
+    declared = re.search(r"^\s*stop_grace_period:\s*(\d+)s\s*$", compose_text(), re.MULTILINE)
+    assert declared, "the compose file no longer declares stop_grace_period for the worker"
+
+    grace = float(declared.group(1))
+
+    assert grace >= INGEST_TIMEOUT_SECONDS + DRAIN_MARGIN_SECONDS, (
+        f"stop_grace_period is {grace:.0f}s and the ingest stage may run for "
+        f"{INGEST_TIMEOUT_SECONDS:.0f}s. A drain that is SIGKILLed leaves the job it "
+        "claimed in state `claimed` until the visibility timeout expires."
+    )
+
+
+def test_no_service_but_the_api_and_the_player_is_published_on_every_interface() -> None:
+    """A publish spec with no host address is open to the whole network the host is on.
+
+    `- "5432:5432"` binds `0.0.0.0`, and this port was observed open on the machine's LAN
+    address: every guide, every page key and every job row behind one password, reachable
+    from any host on a cafe, hotel or shared-office network. The stated requirement is
+    only that `poe test` and alembic reach the database *from the host*, which
+    `127.0.0.1:5432:5432` satisfies exactly.
+
+    `api` and `web` are exempt by name and not by accident -- P0-14 needs a phone on the
+    LAN to reach them.
+
+    Fails if a bind address is dropped from any other service's mapping, or if a new
+    service publishes a port without one.
+    """
+    exposed = sorted(
+        f"{service}: {mapping}"
+        for service, mapping in published_ports()
+        if service not in PUBLICLY_BOUND_SERVICES and not mapping.startswith("127.0.0.1:")
+    )
+
+    assert not exposed, (
+        f"these mappings publish on every interface: {exposed}. Only "
+        f"{sorted(PUBLICLY_BOUND_SERVICES)} are reached from another device."
     )

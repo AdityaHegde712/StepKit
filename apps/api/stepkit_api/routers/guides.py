@@ -30,7 +30,13 @@ a job.
    is the one that matters: without it a renamed ZIP is stored, queued, and fails three
    stages later against a guide whose uploader was told it was accepted.
 
-Nothing is stored before all four pass. A refusal that has already written to the blob
+4. The body not arriving fast enough to be worth a slot -> `408`. The three above bound
+   what a request may *contain*; this one bounds what it may *occupy*. An upload that
+   sends a valid part header and then drips is refused on a deadline derived from the
+   size it is allowed to send, because `MAX_CONCURRENT_UPLOADS` counts requests and can
+   see nothing about how long one of them lasts.
+
+Nothing is stored before all five pass. A refusal that has already written to the blob
 store is an unauthenticated write primitive with a 4xx on it (D-021).
 """
 
@@ -38,6 +44,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 import uuid
 from collections.abc import AsyncGenerator
 from typing import Annotated, Final
@@ -55,7 +62,13 @@ from stepkit_core.pipeline.runner import enqueue_stage, publishable_summary
 from stepkit_core.pipeline.stages import FIRST_STAGE, STAGE_SUCCESSOR
 from stepkit_core.store.repositories import GuideRepository
 
-__all__ = ["GuideStatusResponse", "UploadAccepted", "current_stage", "router"]
+__all__ = [
+    "GuideStatusResponse",
+    "UploadAccepted",
+    "current_stage",
+    "router",
+    "upload_read_timeout_seconds",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -97,12 +110,47 @@ UPLOAD_FIELD: Final = "file"
 #: and PyMuPDF's closure. It is a constant and not a setting for D-021.1's reason: what
 #: a deployment will spend on an anonymous request is a decision with a test attached,
 #: not a knob somebody raises during an incident.
+#:
+#: It bounds resident bytes and nothing else. What bounds the *time* a slot is held is
+#: `upload_read_timeout_seconds` below, and the two are separate because they answer
+#: separate questions -- see that constant's note for the attack that proved it.
 MAX_CONCURRENT_UPLOADS: Final = 4
 
 #: How long a caller waits for a slot before being told to come back. Short on purpose:
 #: a long queue is the same memory problem with the connections held open as well, and
 #: a 503 with `Retry-After` is an answer a client can act on.
 UPLOAD_SLOT_WAIT_SECONDS: Final = 2.0
+
+#: The floor rate an upload must sustain while it holds a slot, in bytes per second.
+#:
+#: **`MAX_CONCURRENT_UPLOADS` bounds how many uploads are in flight and can see nothing
+#: about how long one of them lasts.** `_bounded_stream` raised only once the ceiling had
+#: actually arrived and never because it had not, and uvicorn applies no read timeout to
+#: a request body -- so four anonymous `Transfer-Encoding: chunked` POSTs that sent a
+#: valid part header and then dripped one byte a second held all four slots for as long
+#: as they liked, and every other caller got the 503 above. Measured against the running
+#: stack: the slow clients were still holding after 45 s and a legitimate upload was
+#: refused. A semaphore chosen to make the *memory* bound tight was credited with
+#: protecting *availability* -- a rule placed where it cannot see the property it governs.
+#:
+#: 128 KiB/s is 1 Mbit/s of goodput: the floor a usable mobile uplink meets and an order
+#: of magnitude under any fixed line, so it refuses no upload a real client makes. It is
+#: five orders of magnitude above the drip that costs an attacker nothing to hold.
+MIN_UPLOAD_BYTES_PER_SECOND: Final = 128 * 1024
+
+#: How long a client is not judged on its rate at all. TCP slow start and any TLS
+#: handshake in front of this service happen inside it, and it is also the permanent
+#: cushion the floor is measured with -- at the rate above it is 256 KiB of credit a
+#: conforming client never has to earn back.
+UPLOAD_READ_GRACE_SECONDS: Final = 2.0
+
+#: How long the body may deliver *nothing* before the slot is taken back.
+#:
+#: The floor is checked when a chunk arrives, so it cannot see a client that sends none:
+#: a request whose headers are complete and whose body never starts produces no iteration
+#: at all. Ten seconds of total silence is a connection that has gone away, not a slow
+#: one.
+UPLOAD_IDLE_SECONDS: Final = 10.0
 
 #: What every PDF starts with, per ISO 32000-1 7.5.2. Five bytes, read before anything
 #: parses the file: `PdfIngestor` is a C library over a stranger's input (D-022's ML
@@ -137,6 +185,10 @@ MALFORMED_UPLOAD_DETAIL: Final = (
 )
 NO_SUCH_GUIDE_DETAIL: Final = "No such guide."
 BUSY_DETAIL: Final = "This service is handling as many uploads as it can. Try again shortly."
+SLOW_UPLOAD_DETAIL: Final = (
+    "This upload did not arrive quickly enough and was cancelled. Check the connection, "
+    "then send the file again."
+)
 
 
 class UploadAccepted(BaseModel):
@@ -232,6 +284,36 @@ def _safe_filename(raw: str | None) -> str:
     return cleaned[:MAX_FILENAME_LENGTH] or FALLBACK_FILENAME
 
 
+def upload_read_timeout_seconds(limit: int) -> float:
+    """The outer bound on one read, derived from the bound the body is allowed to fill.
+
+    **Derived, never a second constant.** `max_upload_bytes` is a setting (D-024), so a
+    fixed deadline would be one number living in two places with nothing relating them:
+    raise the limit and the deadline silently starts refusing documents this service
+    still advertises as acceptable, and no test could see it. Expressed through the rate
+    floor, the deadline moves with the limit and the relation is itself assertable.
+
+    **It is the backstop and not the mechanism.** A slow *body* is caught by the floor
+    inside `_bounded_stream`, in seconds, because that is the only place that can see
+    bytes arriving; a body that never starts is caught by `UPLOAD_IDLE_SECONDS`. What is
+    left for this one is everything in `_read_upload` that is not the stream -- the
+    parser's own work and the read back out of the spooled file -- where there are no
+    chunks to count and so no progress to measure.
+    """
+    ceiling = limit + MULTIPART_ENVELOPE_ALLOWANCE
+    return UPLOAD_READ_GRACE_SECONDS + ceiling / MIN_UPLOAD_BYTES_PER_SECOND
+
+
+class _UploadTooSlow(Exception):  # noqa: N818 - suffix-free, as the rest of the family is
+    """Raised from inside the body stream when the client stops paying for its slot.
+
+    Private, and distinct from `_UploadTooLarge` for the same reason that one is private:
+    both are raised inside an async generator the multipart parser is iterating, and
+    "this body is too big", "this body is too slow" and "this body is malformed" are
+    three different answers, owed three different refusals.
+    """
+
+
 class _UploadTooLarge(Exception):  # noqa: N818 - suffix-free, as the rest of the family is
     """Raised from inside the body stream when the request exceeds the envelope bound.
 
@@ -257,12 +339,36 @@ async def _bounded_stream(request: Request, ceiling: int) -> AsyncGenerator[byte
     with no dependency on which branch the parser takes. The ceiling is the upload limit
     plus the envelope allowance, so a document of exactly the maximum size still arrives
     intact.
+
+    **The second bound is on rate, and it is here for the same reason the first one is.**
+    A size ceiling can only fire once the bytes have arrived; it says nothing at all about
+    a client that never sends them. This loop is the one place that sees each chunk as it
+    lands, so it is the only place a floor rate can be enforced -- and a floor is what
+    turns "how many uploads" into "how long one of them may last", which is the property
+    `MAX_CONCURRENT_UPLOADS` was wrongly credited with holding. `anext` is driven by hand
+    rather than by `async for` so that each read carries its own idle bound: a body that
+    stops arriving altogether produces no chunk, and a rule that only runs on arrival
+    would wait for it forever.
     """
+    started = time.monotonic()
     received = 0
-    async for chunk in request.stream():
+    chunks = request.stream().__aiter__()
+    while True:
+        try:
+            async with asyncio.timeout(UPLOAD_IDLE_SECONDS):
+                chunk = await anext(chunks)
+        except StopAsyncIteration:
+            return
+        except TimeoutError as exc:
+            raise _UploadTooSlow from exc
         received += len(chunk)
         if received > ceiling:
             raise _UploadTooLarge
+        owed = MIN_UPLOAD_BYTES_PER_SECOND * (
+            time.monotonic() - started - UPLOAD_READ_GRACE_SECONDS
+        )
+        if received < owed:
+            raise _UploadTooSlow
         yield chunk
 
 
@@ -288,6 +394,10 @@ async def _read_upload(request: Request, limit: int) -> tuple[bytes, str]:
     except _UploadTooLarge as exc:
         raise _refuse(
             status.HTTP_413_CONTENT_TOO_LARGE, TOO_LARGE_DETAIL, "body_over_limit"
+        ) from exc
+    except _UploadTooSlow as exc:
+        raise _refuse(
+            status.HTTP_408_REQUEST_TIMEOUT, SLOW_UPLOAD_DETAIL, "upload_below_floor_rate"
         ) from exc
     except MultiPartException as exc:
         # The envelope itself is malformed, which is a different fault from an oversized
@@ -358,11 +468,21 @@ async def upload_guide(
             **{"Retry-After": "5"},
         ) from exc
     try:
-        data, filename = await _read_upload(request, limit)
+        # The deadline is inside the slot and wraps only the read, because the read is
+        # the part a client controls the duration of. `blobs.put` below is local disk
+        # over bytes already in hand, and the two inserts happen after the slot is
+        # released -- a timeout around either of those would be a bound on this service's
+        # own slowness, reported to the caller as their fault.
+        async with asyncio.timeout(upload_read_timeout_seconds(limit)):
+            data, filename = await _read_upload(request, limit)
         ref = await service.blobs.put(data, SOURCE_CONTENT_TYPE)
         # Dropped before the slot is, so the slot bounds what it claims to bound: `data`
         # would otherwise stay bound through both inserts and the response.
         del data
+    except TimeoutError as exc:
+        raise _refuse(
+            status.HTTP_408_REQUEST_TIMEOUT, SLOW_UPLOAD_DETAIL, "upload_read_timeout"
+        ) from exc
     finally:
         # Released before the transaction. The slot bounds *resident bytes*, and by here
         # there are none; holding it across the two inserts would make a slow database
