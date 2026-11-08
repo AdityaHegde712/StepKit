@@ -99,6 +99,10 @@ files = [
     "apps/api/tests",
     "worker/tests",
     "conftest.py",
+    # `infra/worker_healthcheck.py` runs in production -- it is the worker container's
+    # liveness probe. A script Docker executes every ten seconds is not a place for an
+    # unchecked `AttributeError`, so it is type-checked like everything else.
+    "infra",
 ]
 # mypy derives a module name from a file path, so three files named `conftest.py` are one
 # module to it. `apps/api/tests/__init__.py` resolves the first collision by making that
@@ -170,10 +174,45 @@ cmd = "alembic downgrade -1"
 help = "Everything CI runs for Python"
 sequence = ["lint", "types", "test"]
 
+# ---------------------------------------------------------------------------
+# The local stack (P0-12). `make dev` is what AC6 names; there is no Makefile and
+# there will not be one -- D-013 and B-001 record that `make` is absent on this
+# project's Windows development machine, so a Makefile now would reintroduce the bug
+# B-001 exists to remember. The AC's intent, one command from a clean checkout to a
+# running stack, is `uv run poe dev`.
+#
+# Every task passes `--env-file .env` explicitly. Compose's own default is
+# `<directory of the first -f file>/.env`, i.e. `infra/.env` -- not the repository
+# root's, which is the one `.env.example` tells you to create.
+# ---------------------------------------------------------------------------
+[tool.poe.tasks.dev-env]
+help = "Fail unless .env exists; never creates or reads one"
+# **This task deliberately does not create `.env`.** Creating it is hard stop #1 in
+# the project protocol -- nothing automated reads, writes or overwrites that file,
+# and the owner ruled on 2026-11-07 that the guard is worth more than the keystroke.
+# A guard with one exception is harder to reason about than a guard with none, and
+# the exception would sit in the one task a newcomer runs first.
+#
+# So AC6's "single command from clean checkout to running stack" is two commands on
+# a genuinely clean checkout -- copy the template once, then `poe dev` for ever
+# after. The message below is the whole of the difference.
+cmd = '''python -c "import pathlib,sys; sys.exit(0) if pathlib.Path('.env').exists() else sys.exit('.env is missing. Copy .env.example to .env and set POSTGRES_PASSWORD, then run `uv run poe dev` again. Nothing automated will create it for you.')"'''
+
 [tool.poe.tasks.dev]
-help = "Bring up the full local stack"
-cmd = "docker compose -f infra/docker-compose.yml up -d --build"
+help = "Bring the whole local stack up: postgres, migrations, api, worker"
+sequence = [
+    "dev-env",
+    { cmd = "docker compose --env-file .env -f infra/docker-compose.yml up -d --build" },
+]
 
 [tool.poe.tasks.dev-down]
-help = "Tear the local stack down, keeping data"
-cmd = "docker compose -f infra/docker-compose.yml down"
+help = "Stop the stack and keep its data"
+cmd = "docker compose --env-file .env -f infra/docker-compose.yml down"
+
+[tool.poe.tasks.dev-logs]
+help = "Follow the API and worker logs"
+cmd = "docker compose --env-file .env -f infra/docker-compose.yml logs -f api worker"
+
+[tool.poe.tasks.dev-reset]
+help = "Stop the stack and DROP its volumes -- every guide, every page image, gone"
+cmd = "docker compose --env-file .env -f infra/docker-compose.yml down -v"

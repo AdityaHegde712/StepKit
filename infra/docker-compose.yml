@@ -1,0 +1,226 @@
+# The local stack: Postgres, a one-shot migration, the API, the worker, and (behind a
+# profile) the Next.js player.
+#
+#   uv run poe dev          bring it up          uv run poe dev-logs    follow it
+#   uv run poe dev-down     stop it, keep data   uv run poe dev-reset   stop it, drop data
+#
+# `make dev` is what P0-12 AC6 asks for by name. There is no Makefile and there will not
+# be one: D-013 and B-001 record that `make` is absent on this project's Windows
+# development machine, and a task runner that only works in CI is worse than none. The
+# AC's intent -- one command, clean checkout to running stack -- is met by `poe dev`.
+#
+# ---------------------------------------------------------------------------
+# AC5: there is not one credential in this file.
+# ---------------------------------------------------------------------------
+# Every secret-shaped value is `${NAME}` with **no default**, so an unset variable
+# produces an empty interpolation and a loud failure rather than a working stack running
+# on a password that is committed to git. The names are documented in `.env.example`;
+# the values live in `.env`, which is gitignored and which no agent reads or writes.
+#
+# `env_file:` is deliberately not used. The committed template points `DATABASE_URL` at
+# `localhost:5432` and `BLOB_STORE_PATH` at `./data/blobs`, because that is correct for
+# pytest and alembic on the host -- and both are wrong inside a container, where the
+# database is a service name and a relative path has no repository to anchor to. Passing
+# the file through wholesale would hand every service the host's answers. So each
+# service's environment is spelled out below, composed from the parts in `.env`.
+
+name: stepkit
+
+# ---------------------------------------------------------------------------
+# Shared fragments. YAML anchors, not duplication: the API and the migration run from
+# the same image and must see the same database, and the worker must see the same blob
+# directory as the API or a page image lands where nothing serves it.
+# ---------------------------------------------------------------------------
+x-api-build: &api-build
+  # The repository root, never `apps/api`: `uv sync --frozen` needs the root
+  # `pyproject.toml`, `uv.lock` and every member's manifest in one tree. `.dockerignore`
+  # at that root is what keeps the context from including `.git` and `data/`.
+  context: ..
+  dockerfile: infra/api.Dockerfile
+
+x-database-url: &database-url
+  # Inside the network the host is the service name. `postgresql+asyncpg://` is the
+  # scheme `stepkit_core.store.session.create_engine` expects; the driver suffix is not
+  # decoration, and a plain `postgresql://` URL selects psycopg, which is not installed.
+  DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+
+x-paths: &paths
+  # **Absolute, on purpose.** `stepkit_core.settings` anchors a relative path against the
+  # repository root, which it finds by walking up from its own file for the
+  # `pyproject.toml` that declares `[tool.uv.workspace]` (D-024.1). The images carry that
+  # file so the anchor resolves, but naming the directory absolutely is what makes the
+  # blob store independent of where the package happens to be installed -- and it is the
+  # same path the named volume is mounted at in both the API and the worker.
+  BLOB_STORE_BACKEND: ${BLOB_STORE_BACKEND}
+  BLOB_STORE_PATH: /app/data/blobs
+  VLM_FIXTURE_PATH: /app/tests/fixtures/vlm
+
+services:
+  # -------------------------------------------------------------------------
+  postgres:
+    # Pinned to the exact image the test suite runs against (`conftest.py`'s
+    # POSTGRES_IMAGE). `SKIP LOCKED` behaviour, partial-index planning and regex CHECK
+    # constraints are version behaviour (D-006, P0-04 AC5); a stack on a different major
+    # than the suite is a dialect mismatch nobody would see until production.
+    image: postgres:16.4-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      # A named volume, not a bind into the repository: D-010 keeps `data/` out of git,
+      # and `docker compose down -v` has to be able to drop this cleanly (AC3).
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      # Published so `poe test` and `alembic` can reach the same database from the host.
+      - "5432:5432"
+    healthcheck:
+      # `$$` escapes compose's own interpolation, so the shell inside the container
+      # expands these from the container's environment. `-d` matters: `pg_isready`
+      # without a database name answers for the server, and the entrypoint creates the
+      # database *after* the server first accepts connections -- so the un-named form
+      # reports healthy during a window where connecting to that database still fails.
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB} -q"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+    restart: unless-stopped
+
+  # -------------------------------------------------------------------------
+  migrate:
+    # **Migrations run here and nowhere else.** Not in the API's lifespan and not in the
+    # worker's startup, for two reasons. The operational one: two replicas racing
+    # `alembic upgrade head` against one database is lock contention waiting to happen,
+    # and a schema change should be a step an operator can watch succeed or fail on its
+    # own. The specific one: `packages/core/migrations/env.py` calls `fileConfig`, and
+    # B-016 records that running it **in-process** silenced every already-imported
+    # project logger for the rest of that process. `env.py` now passes
+    # `disable_existing_loggers=False`, so the trap is disarmed -- but a short-lived
+    # container whose whole job is the upgrade cannot step on a long-lived process's
+    # logging however that argument ends up set.
+    build: *api-build
+    # The same build block as `api`, so this is the same image content and the same
+    # cached layers -- but it needs a tag of its own. Compose's bake builder runs every
+    # service's build in parallel and refuses two targets exporting to one tag
+    # ("image ... already exists"), which is what a shared `stepkit-api:local` produced.
+    image: stepkit-migrate:local
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      <<: [*database-url, *paths]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # One shot. `no` is the default and is stated because it is load-bearing: a restart
+    # policy here would retry a genuinely failing migration forever, and the services
+    # waiting on `service_completed_successfully` would hang instead of reporting.
+    restart: "no"
+
+  # -------------------------------------------------------------------------
+  api:
+    build: *api-build
+    image: stepkit-api:local
+    environment:
+      <<: [*database-url, *paths]
+      MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES}
+      ENVIRONMENT: ${ENVIRONMENT}
+      LOG_LEVEL: ${LOG_LEVEL}
+    volumes:
+      # Shared with the worker. The worker writes page images, the API serves them at
+      # `/blobs/<key>`; two separate volumes would mean a player with no pictures and
+      # nothing raised anywhere (D-011, and the whole of D-024's argument).
+      - blobs:/app/data/blobs
+    ports:
+      - "8000:8000"
+    depends_on:
+      # AC4. `service_healthy` is what makes this a wait rather than a race: without it
+      # the API starts the moment the Postgres *container* exists, which is several
+      # seconds before the server accepts a connection.
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      # `/healthz` opens a connection and runs `SELECT 1` (see `stepkit_api.main`), so
+      # this is a real dependency check and not a constant. `urllib` rather than curl:
+      # the slim base image has no curl, and adding one to run a health check puts a
+      # package on the attack surface in place of a line of Python already in the image.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=5)"]
+      interval: 5s
+      timeout: 10s
+      retries: 12
+      start_period: 15s
+    restart: unless-stopped
+
+  # -------------------------------------------------------------------------
+  worker:
+    build:
+      context: ..
+      dockerfile: infra/worker.Dockerfile
+    image: stepkit-worker:local
+    environment:
+      <<: [*database-url, *paths]
+      WORKER_POLL_INTERVAL_SECONDS: ${WORKER_POLL_INTERVAL_SECONDS}
+      LOG_LEVEL: ${LOG_LEVEL}
+      # WORKER_ID is deliberately NOT passed. `.env.example` documents it as blank, and
+      # `WorkerSettings.worker_id` is `min_length=1` -- an empty value is set, not
+      # absent, so forwarding it would fail validation at startup. Unset, the default is
+      # `<hostname>-<pid>`, and a container's hostname is its id, which is exactly the
+      # per-process identity `jobs.claimed_by` exists to carry.
+    volumes:
+      - blobs:/app/data/blobs
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      # The worker speaks no HTTP, so this probes its one dependency instead. It is an
+      # honest partial check and the script says so in full: it proves the queue is
+      # reachable with this container's credentials, not that the poll loop is alive.
+      test: ["CMD", "python", "/app/infra/worker_healthcheck.py"]
+      interval: 10s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    # The drain needs time to finish the job in flight. Docker's default is 10s, after
+    # which PID 1 is SIGKILLed -- which would leave a row in state `claimed` until the
+    # visibility timeout expires, the exact outcome P0-11 AC2 forbids.
+    stop_grace_period: 60s
+    restart: unless-stopped
+
+  # -------------------------------------------------------------------------
+  web:
+    # **Behind a profile, and this is not a dodge.** `apps/web/` does not exist until
+    # P0-13; a compose file that references a build context with no source in it cannot
+    # come up, so leaving `web` in the default set would make `docker compose up` fail
+    # for every service. Profiled, `docker compose up` brings up postgres, migrate, api
+    # and worker, and P0-13 runs:
+    #
+    #     docker compose --profile web up
+    #
+    # The Dockerfile is written now so P0-13 inherits it rather than inventing a second
+    # convention.
+    profiles: ["web"]
+    build:
+      context: ..
+      dockerfile: infra/web.Dockerfile
+    image: stepkit-web:local
+    environment:
+      # What the player calls, and what a QR code encodes. Both come from `.env` because
+      # a QR scanned on a phone cannot resolve `localhost` (see `.env.example`).
+      API_BASE_URL: ${API_BASE_URL}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL}
+    ports:
+      - "3000:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  # Named, so `down` keeps them and `down -v` drops them (AC3). Not bind mounts: a bind
+  # into the repository would put Postgres's data directory and the blob store inside a
+  # tree D-010 keeps clean, and would inherit the host's file ownership.
+  pgdata:
+  blobs:

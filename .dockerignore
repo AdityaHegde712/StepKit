@@ -1,0 +1,77 @@
+# Build context exclusions for infra/*.Dockerfile.
+#
+# The build context is the REPOSITORY ROOT (compose sets `context: ..`), because a uv
+# workspace cannot be installed from one member's directory: `uv sync --frozen` needs
+# the root `pyproject.toml`, `uv.lock` and every member's `pyproject.toml` in one tree.
+# That makes this file load-bearing rather than cosmetic -- without it the context is
+# `.git`, `.venv`, the Postgres-sized `.mypy_cache` and whatever is under `data/`.
+#
+# This is a denylist on purpose. An allowlist (`*` then `!path`) reads cleanly and then
+# silently drops a workspace member the day one is added, which is the failure mode
+# `.gitignore`'s `data/` comment is about one directory up.
+
+# --- Never, under any circumstance -------------------------------------------
+# Hard stop: a real `.env` must not enter an image layer, where it survives every
+# later `rm` and is readable by anyone who can pull the image. The negation keeps the
+# committed template, which holds placeholders only and is what `.env.example` is for.
+.env
+.env.*
+!.env.example
+
+# --- Host-only toolchain state -----------------------------------------------
+# `.venv` holds Windows executables and absolute host paths; copying it in would both
+# bloat the context and shadow the Linux environment `uv sync` builds in the image.
+.venv/
+venv/
+.git/
+.gitignore
+.gitattributes
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+htmlcov/
+.coverage
+coverage.xml
+
+# --- Node, for infra/web.Dockerfile ------------------------------------------
+# `node_modules` is reinstalled inside the image from the lockfile; a host copy is
+# platform-specific and defeats the layer cache on every build.
+node_modules/
+.next/
+out/
+dist/
+*.tsbuildinfo
+.turbo/
+
+# --- Repository content no service reads at runtime --------------------------
+# D-010: `data/` is the corpus and the blob store. It is gitignored in full and must
+# not enter an image either -- the blobs live on a named volume, not in a layer.
+data/
+models/
+*.safetensors
+*.gguf
+starting_point/
+docs/
+.agent-tasks/
+.github/
+LICENSE
+HANDOFF.md
+
+# --- Tests -------------------------------------------------------------------
+# Not shipped: they pull testcontainers, httpx and pytest into a runtime image for no
+# runtime benefit. `uv sync --no-dev` already leaves the dev group out, so copying the
+# suites in would give a container test files it cannot run.
+tests/
+conftest.py
+packages/core/tests/
+apps/api/tests/
+worker/tests/
+
+# --- Editor / OS -------------------------------------------------------------
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
