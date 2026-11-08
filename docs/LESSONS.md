@@ -78,3 +78,26 @@ single-commit unit
 + await self._outputs.replace(guide_id, stage, output)
 ```
 `packages/core/stepkit_core/pipeline/runner.py:247`
+
+---
+
+### L-005 — A "walking skeleton" built bottom-up is not a walking skeleton  [owner's correction, scored 5/5]
+
+| Field | Detail |
+| :--- | :--- |
+| **My Original Call** | Phase 0 decomposed into 16 tasks ordered by layer: domain models, then persistence, then the queue, then the pipeline, then the API, then the worker, then containers, and only then the player, the QR code and CI. Each task's seam was correct before anything was built on it, and the dependency ordering never had to be revised. I defended the pace as the cost of a quality protocol. |
+| **Failure Mode** | Nothing was demonstrable until commit 20 of 20, on day 9. The owner's stated priority is *"demonstrability followed by iterating for technical depth"* — the plan inverted it exactly. The concrete cost is not slowness, it is **the absence of a feedback signal**: for nine days no one could see the product, so no scope error, no interaction mistake and no wrong assumption about what the artifact should feel like could possibly surface. A bottom-up plan defers every learning opportunity to the end, which is where it is most expensive to act on. The owner is building a portfolio artifact; for nine days there was nothing to show. |
+| **Better Design** | A real walking skeleton: the **thinnest end-to-end thread that runs**, demonstrable from day one, with every layer deliberately and visibly bad. Hard-code a guide. Serve one ugly page. Encode a QR to it. Scan it with a phone. *Then* replace each layer in place while the thread keeps running. |
+| **Why It Wins** | The thread is the integration proof, and it exists before there is anything to integrate — so integration risk is paid down first rather than discovered last. Every subsequent task becomes a replacement inside a system that already works end to end, which is also the only state in which "did this break the demo?" is a question you can answer in seconds. The trade-off it accepts is real and I should have named it: some early work is deliberately thrown away, and the seams get designed under less information. This project chose the opposite trade and got correct seams at the price of nine blind days. |
+| **Generalizable Rule** | A walking skeleton is defined by **reaching both ends**, not by being small. If the plan's first demonstrable moment is not in its first slice, the plan is bottom-up layering wearing the name — rename it or re-order it, but do not let the label hide the inversion. |
+
+The correction is the owner's and it is exact: depth-before-demonstrability does not merely delay a
+walking skeleton, it **contradicts the pattern's definition**. I had described the symptom (nothing
+to show until the end) and scored the decomposition 3/5 for it, while still treating the ordering as
+defensible. It was not. The dependency ordering was sound; the *slicing* was wrong. Those are
+different axes and I had collapsed them.
+
+**Acted on, same day:** Phase 0's remaining tasks were re-ordered to put the scannable thread first.
+See `.agent-tasks/TASKS.md` and PLAN.md's M4 entry.
+
+---
