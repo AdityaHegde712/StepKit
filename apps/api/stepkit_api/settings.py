@@ -29,13 +29,85 @@ away from money, and the values at this layer genuinely do come from the environ
 
 from __future__ import annotations
 
-from pydantic import Field, SecretStr
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from urllib.parse import urlsplit
 
+import qrcode
+from pydantic import AliasChoices, Field, SecretStr, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+from qrcode import constants as qr_constants
+
+from stepkit_core.domain.slug import SLUG_LENGTH
 from stepkit_core.settings import Settings as CoreSettings
 from stepkit_core.settings import load_settings
 
-__all__ = ["MAX_UPLOAD_BYTES_DEFAULT", "ApiSettings"]
+__all__ = [
+    "MAX_QR_VERSION",
+    "MAX_UPLOAD_BYTES_DEFAULT",
+    "MIN_MODULE_MM",
+    "PLAYER_BASE_URL_DEFAULT",
+    "PLAYER_PATH_TEMPLATE",
+    "PRINTED_WIDTH_MM",
+    "QR_ERROR_CORRECTION",
+    "QUIET_ZONE_MODULES",
+    "ApiSettings",
+    "player_url",
+]
+
+# ---------------------------------------------------------------------------
+# What a printed QR code resolves to, and what makes it printable (P0-14).
+#
+# These sit here rather than beside the route because the property they govern is a
+# property of the *configuration*, not of a request: the symbol's version is decided by
+# the length of the encoded URL, the slug's length is a constant, and the base URL is
+# the one variable. A check inside the handler would refuse one guide at a time, in
+# production, with an unscannable label already in somebody's hand. `routers/qr.py`
+# imports them, which is why a reader of the route finds them named there too.
+# ---------------------------------------------------------------------------
+
+#: The path this service actually serves today.
+#:
+#: **P0-13 flips exactly this, and the alias below, and nothing else.** PLAN.md 2.4 and
+#: the P0-14 AC both name `{PUBLIC_BASE_URL}/g/{slug}` -- the Next.js player, which does
+#: not exist until P0-13 creates `apps/web/`. A code encoding `/g/{slug}` today is a dead
+#: link on a printed label, which defeats the reason this task was pulled ahead of P0-13
+#: (`docs/LESSONS.md` L-005: a walking skeleton is defined by reaching both ends). When
+#: `apps/web/` lands, this becomes `/g/{slug}` and `player_base_url`'s fallback alias
+#: becomes `PUBLIC_BASE_URL`. Two literals, one commit, no new seam.
+PLAYER_PATH_TEMPLATE = "/player/{slug}"
+
+#: Level M: about 15% of the symbol may be obscured and still decode. L is too little for
+#: a label that gets printed, handled and taped to a part; Q and H buy robustness by
+#: growing the symbol, which costs module pitch at a fixed 3 cm.
+QR_ERROR_CORRECTION = qr_constants.ERROR_CORRECT_M
+
+#: ISO/IEC 18004 requires four modules of light margin on every side. A symbol rendered
+#: flush to the edge of the image will not decode against a dark surface, and nothing
+#: about the payload or the error-correction level would say so.
+QUIET_ZONE_MODULES = 4
+
+#: The printed size AC3 names, in millimetres.
+PRINTED_WIDTH_MM = 30.0
+
+#: Below roughly half a millimetre a phone camera stops resolving the module grid at a
+#: comfortable distance. This is the number that turns "scannable at 3 cm" from a hope
+#: into arithmetic.
+MIN_MODULE_MM = 0.5
+
+#: The largest symbol that still clears `MIN_MODULE_MM` at `PRINTED_WIDTH_MM`. A
+#: version-V symbol is `4V + 17` modules wide, plus the quiet zone on both sides.
+#: Derived rather than written as a literal, so changing either bound moves it.
+MAX_QR_VERSION = int((PRINTED_WIDTH_MM / MIN_MODULE_MM - 17 - 2 * QUIET_ZONE_MODULES) // 4)
+
+#: Used when neither `PLAYER_BASE_URL` nor `API_BASE_URL` is set. The same value
+#: `.env.example` documents for `API_BASE_URL`, so an unconfigured process and the
+#: committed template describe the same service.
+PLAYER_BASE_URL_DEFAULT = "http://localhost:8000"
+
+
+def player_url(base_url: str, slug: str) -> str:
+    """The address a QR code for `slug` encodes. One place builds it."""
+    return base_url.rstrip("/") + PLAYER_PATH_TEMPLATE.format(slug=slug)
+
 
 #: 25 MiB, the value `.env.example` documents for `MAX_UPLOAD_BYTES`. The literal is
 #: repeated in neither place by accident: a default that disagreed with the committed
@@ -63,3 +135,58 @@ class ApiSettings(BaseSettings):
     #: rather than a call at every use site, so the configuration an app is running with
     #: is one object a test can state in full.
     core: CoreSettings = Field(default_factory=load_settings)
+
+    #: The origin a printed QR code sends a phone to.
+    #:
+    #: **One setting, read from `PLAYER_BASE_URL` and falling back to `API_BASE_URL`.**
+    #: `PUBLIC_BASE_URL` is `http://localhost:3000` -- the Next.js app, which P0-13
+    #: creates and which does not exist yet -- so resolving against it today would print
+    #: a dead link. The alias chain is where that is decided, and it is the whole of what
+    #: P0-13 changes here: the fallback becomes `PUBLIC_BASE_URL`, and
+    #: `PLAYER_PATH_TEMPLATE` becomes `/g/{slug}`.
+    #:
+    #: It must be the externally reachable origin. A phone cannot resolve `localhost`,
+    #: and a code encoding it is valid, scannable and useless.
+    player_base_url: str = Field(
+        default=PLAYER_BASE_URL_DEFAULT,
+        validation_alias=AliasChoices("player_base_url", "api_base_url"),
+    )
+
+    @field_validator("player_base_url")
+    @classmethod
+    def _must_resolve_and_print(cls, value: str) -> str:
+        """Refuse a base URL that would make this deployment's codes unusable.
+
+        Both failures are silent everywhere else. A scheme-less or `ftp://` base encodes
+        a string no camera app will navigate to; a base long enough to push the symbol
+        past `MAX_QR_VERSION` encodes a grid too fine to read at 3 cm. In neither case
+        does anything raise -- the route returns 200, the PNG is well formed, and the
+        person holding the label is the one who finds out.
+
+        The length bound is measured by encoding the longest URL this deployment can ever
+        produce -- every slug is exactly `SLUG_LENGTH` characters -- rather than by a
+        character count standing in for one. The mapping from string length to symbol
+        version is a table, and a hand-derived threshold would be a second copy of it.
+        """
+        base = value.strip().rstrip("/")
+        parsed = urlsplit(base)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(
+                "PLAYER_BASE_URL must be an absolute http:// or https:// origin: a QR "
+                "code is resolved by a camera app, which navigates to nothing else. "
+                f"Got {value!r}."
+            )
+        longest = player_url(base, "m" * SLUG_LENGTH)
+        code = qrcode.QRCode(
+            error_correction=QR_ERROR_CORRECTION, border=QUIET_ZONE_MODULES, box_size=1
+        )
+        code.add_data(longest)
+        code.make(fit=True)
+        if code.version > MAX_QR_VERSION:
+            raise ValueError(
+                f"PLAYER_BASE_URL is too long: {len(longest)} characters needs a version "
+                f"{code.version} symbol, and anything past version {MAX_QR_VERSION} is "
+                f"not scannable at {PRINTED_WIDTH_MM:.0f} mm -- its modules fall below "
+                f"{MIN_MODULE_MM} mm. Use a shorter origin."
+            )
+        return base

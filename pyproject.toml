@@ -123,6 +123,16 @@ exclude = ['^worker/tests/conftest\.py$']
 module = ["asyncpg.*"]
 ignore_missing_imports = true
 
+# `qrcode` (P0-14) ships no py.typed marker and no stubs are in the dependency set.
+# `types-qrcode` exists on PyPI, but adding a dependency is a hard stop in this project
+# and a stub package for forty lines of use is not a trade worth making -- the surface
+# touched is `QRCode`, `add_data`, `make`, `make_image` and two constant tables, and the
+# test suite decodes the rendered PNG back to a string, which is a stronger check on that
+# call sequence than any stub would be.
+[[tool.mypy.overrides]]
+module = ["qrcode.*"]
+ignore_missing_imports = true
+
 # ---------------------------------------------------------------------------
 # Task runner. `make` is unavailable on Windows, and a task runner that only
 # works in CI is worse than none, so tasks live here and run through uv.

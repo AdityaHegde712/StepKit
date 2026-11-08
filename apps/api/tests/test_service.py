@@ -199,6 +199,11 @@ async def test_the_openapi_schema_generates_and_describes_every_route(
     assert set(schema["paths"]) == {
         "/guides",
         "/guides/{guide_id}",
+        # P0-14. Added to the census, which is what the census is for: this set is
+        # exhaustive on purpose, so a new public route cannot appear without somebody
+        # writing it down here. Nothing about the assertion is weakened -- it is still
+        # an equality over the whole route table.
+        "/guides/{guide_id}/qr.png",
         "/player/{slug}",
         "/healthz",
     }, sorted(schema["paths"])

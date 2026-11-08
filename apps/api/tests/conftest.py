@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from decimal import Decimal
 from pathlib import Path
 
@@ -158,6 +159,44 @@ async def client(app: FastAPI) -> AsyncIterator[AsyncClient]:
         ) as http,
     ):
         yield http
+
+
+@pytest.fixture
+def client_at(
+    api_database_url: str, blob_root: Path
+) -> Callable[[str], AbstractAsyncContextManager[AsyncClient]]:
+    """A client against a service configured with a *different* public origin.
+
+    The `client` fixture above runs on `ApiSettings`' default base URL, which is a
+    localhost address -- so a route that hardcoded localhost and a route that read the
+    setting are indistinguishable through it. This builds a second app whose origin is
+    stated by the caller, which is the only arrangement in which "the value comes from
+    settings" is an observation rather than an inference (P0-14 AC4).
+    """
+
+    @asynccontextmanager
+    async def at(base_url: str) -> AsyncIterator[AsyncClient]:
+        settings = ApiSettings(
+            database_url=SecretStr(api_database_url),
+            player_base_url=base_url,
+            core=CoreSettings(
+                repository_root=repository_root(),
+                blob_store_path=blob_root,
+                vlm_fixture_path=blob_root / "vlm",
+                hosted_vlm_spend_cap_usd=Decimal("0.00"),
+            ),
+        )
+        app = create_app(settings)
+        async with (
+            app.router.lifespan_context(app),
+            AsyncClient(
+                transport=ASGITransport(app=app, raise_app_exceptions=False),
+                base_url="http://testserver",
+            ) as http,
+        ):
+            yield http
+
+    return at
 
 
 #: `Callable[..., Awaitable[Guide]]` rather than a Protocol, because the test modules
