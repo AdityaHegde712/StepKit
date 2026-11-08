@@ -266,6 +266,27 @@ class JobRow(Base):
             postgresql_where=text("state = 'pending'"),
         ),
         # The claim query (P0-05) orders due pending jobs by `next_attempt_at`.
+        #
+        # **The reclaim branch is deliberately unindexed** (M1 finding S2, settled at
+        # P0-11). `claim`'s predicate is an OR: `(state IN (pending, failed) AND
+        # next_attempt_at <= now)` -- which this index serves -- OR `(state = 'claimed'
+        # AND claimed_at <= now - VISIBILITY_TIMEOUT)`, which it cannot filter on. The
+        # second branch is left to a recheck, and that is a bounded cost rather than a
+        # missing index, because **`state = 'claimed'` is a prefix of this index**: the
+        # planner reaches the claimed rows by range scan and rechecks `claimed_at` over
+        # only those. How many are there? One per worker process that currently holds a
+        # job, because `claim` sets exactly one row to `claimed` and `complete`/`fail`
+        # take it straight back out. That is a handful of rows on a table this project
+        # never expects to exceed five rows per guide.
+        #
+        # A partial `Index("ix_jobs_claimed_at", "claimed_at", postgresql_where=text(
+        # "state = 'claimed'"))` was written and rejected on two counts. It cannot serve
+        # the query's `ORDER BY next_attempt_at, id` either, so the sort stays whichever
+        # way this goes -- it would only narrow a set already bounded by the worker
+        # count. And `claimed_at` is rewritten by *every* claim, so the index costs a
+        # write on the hot path to speed up a recheck over single-digit rows. Revisit
+        # when a worker count reaches the dozens, which is a Phase 4 deployment question
+        # and not a Phase 0 one; it is an additive migration when it comes.
         Index("ix_jobs_state_next_attempt_at", "state", "next_attempt_at"),
     )
 

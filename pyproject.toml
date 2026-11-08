@@ -97,8 +97,19 @@ files = [
     "tests",
     "packages/core/tests",
     "apps/api/tests",
+    "worker/tests",
     "conftest.py",
 ]
+# mypy derives a module name from a file path, so three files named `conftest.py` are one
+# module to it. `apps/api/tests/__init__.py` resolves the first collision by making that
+# suite a package; the same trick cannot resolve the second, because both packages would
+# then be named `tests`. The worker's conftest is excluded rather than its test modules,
+# which stay checked -- under D-008 structural typing is the only thing keeping a fake
+# aligned with the Protocol it claims to satisfy, and that is enforced here or nowhere.
+# Removable by giving every suite a distinct package base (`--explicit-package-bases`),
+# which changes the module name of every file in the repository and is not a change to
+# make inside a task.
+exclude = ['^worker/tests/conftest\.py$']
 
 # One per-module override, added alongside the import that needs it (B-005's rule).
 # asyncpg ships no py.typed marker; the test fixtures use it directly to create and drop
