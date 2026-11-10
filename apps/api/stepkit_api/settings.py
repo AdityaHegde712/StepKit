@@ -66,14 +66,23 @@ __all__ = [
 
 #: The path this service actually serves today.
 #:
-#: **P0-13 flips exactly this, and the alias below, and nothing else.** PLAN.md 2.4 and
-#: the P0-14 AC both name `{PUBLIC_BASE_URL}/g/{slug}` -- the Next.js player, which does
-#: not exist until P0-13 creates `apps/web/`. A code encoding `/g/{slug}` today is a dead
-#: link on a printed label, which defeats the reason this task was pulled ahead of P0-13
-#: (`docs/LESSONS.md` L-005: a walking skeleton is defined by reaching both ends). When
-#: `apps/web/` lands, this becomes `/g/{slug}` and `player_base_url`'s fallback alias
-#: becomes `PUBLIC_BASE_URL`. Two literals, one commit, no new seam.
-PLAYER_PATH_TEMPLATE = "/player/{slug}"
+#: **Flipped to `/g/{slug}` on 2026-11-10, which is the path PLAN.md 2.4 and the P0-14 AC
+#: always named.** It was `/player/{slug}` for exactly as long as nothing served the page
+#: a scan is supposed to open: a code encoding a dead link is worse than an ugly one, and
+#: `/player/{slug}` at least returned the guide as JSON.
+#:
+#: `routers/page.py` now serves `/g/{slug}` as a real rendered page, so the code and the
+#: route agree again. `/player/{slug}` stays exactly as it was -- it is the JSON
+#: representation, its tests pin it, and P0-13's HTML page is an addition beside it, not a
+#: replacement for it.
+#:
+#: **The fallback alias below is deliberately NOT flipped with it.** `PUBLIC_BASE_URL` is
+#: `http://localhost:3000`, an origin no phone on the LAN can reach and nothing currently
+#: serves; `API_BASE_URL` points at the service that answers. That second literal moves
+#: when a real public origin is configured, which is a deployment question and not this
+#: one. One literal moved, one deliberately left -- see `docs/LESSONS.md` L-005 for why
+#: reaching both ends outranks matching the plan's spelling.
+PLAYER_PATH_TEMPLATE = "/g/{slug}"
 
 #: Level M: about 15% of the symbol may be obscured and still decode. L is too little for
 #: a label that gets printed, handled and taped to a part; Q and H buy robustness by

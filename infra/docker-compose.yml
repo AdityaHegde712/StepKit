@@ -134,6 +134,20 @@ services:
     environment:
       <<: [*database-url, *paths]
       MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES}
+      # The origin a QR code encodes. Passed explicitly because the container cannot
+      # guess it: `API_BASE_URL` is `http://localhost:8000` in the template, and a phone
+      # scanning a code resolves `localhost` to *itself*, so the code is well-formed,
+      # scannable and useless -- the one failure no assertion about status codes can see.
+      #
+      # No `:-` default, per D-028.3: `.env.example` ships this key set, so an absent
+      # value means the operator deleted it and should hear about it rather than get a
+      # stack quietly pointing somewhere they did not choose. An empty value is also a
+      # value here and is refused at startup by the navigable-origin validator -- the
+      # trap D-028.5 records for WORKER_ID.
+      #
+      # Set `PLAYER_BASE_URL=http://<your LAN address>:8000` in `.env` to scan from a
+      # phone; `localhost` resolves to the phone itself. See `.env.example`.
+      PLAYER_BASE_URL: ${PLAYER_BASE_URL}
       ENVIRONMENT: ${ENVIRONMENT}
       LOG_LEVEL: ${LOG_LEVEL}
     volumes:

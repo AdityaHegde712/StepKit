@@ -38,7 +38,7 @@ from PIL import Image
 from pydantic import SecretStr, ValidationError
 from qrcode import constants as qr_constants
 
-from stepkit_api.routers import player, qr
+from stepkit_api.routers import page, player, qr
 from stepkit_api.settings import ApiSettings
 from stepkit_core.domain import Guide
 from stepkit_core.domain.slug import (
@@ -262,7 +262,7 @@ async def test_the_png_decodes_to_the_player_address_of_this_guides_slug(
 
     assert response.status_code == 200, response.text
     decoded = decode_qr(response.content)
-    assert decoded.payload == f"{api_settings.player_base_url}/player/{guide.public_slug}"
+    assert decoded.payload == f"{api_settings.player_base_url}/g/{guide.public_slug}"
     assert str(guide.id) not in decoded.payload
 
 
@@ -283,7 +283,7 @@ async def test_the_encoded_origin_comes_from_settings_and_is_never_localhost(
 
     assert response.status_code == 200, response.text
     decoded = decode_qr(response.content)
-    assert decoded.payload == f"{ELSEWHERE}/player/{guide.public_slug}"
+    assert decoded.payload == f"{ELSEWHERE}/g/{guide.public_slug}"
     assert "localhost" not in decoded.payload
     assert "127.0.0.1" not in decoded.payload
 
@@ -397,15 +397,29 @@ def test_a_base_url_a_phone_cannot_open_is_refused(base: str) -> None:
 
 
 def test_the_path_the_code_encodes_is_one_this_service_actually_serves() -> None:
-    """P0-13 flips this constant to `/g/{slug}` once `apps/web/` exists.
+    """The constant and the route table must agree, whichever path the constant names.
 
-    Until then the code must point at `/player/{slug}`, which this service serves, and
-    not at `PUBLIC_BASE_URL`'s `/g/{slug}`, which nothing serves at all. A QR code
-    encoding a dead link defeats the entire reason this task was pulled forward
+    Flipped to `/g/{slug}` on 2026-11-10, once `routers/page.py` served a real page
+    there. The assertion did not change shape and was never about a particular path: it
+    is that whatever `PLAYER_PATH_TEMPLATE` says is a path this service answers. A QR
+    code encoding a dead link defeats the entire reason this task was pulled forward
     (`docs/LESSONS.md` L-005), and no probe that only reads the payload back could tell
     the difference -- both are well-formed strings.
+
+    **The served set spans both routers**, which is the half that was wrong rather than
+    the assertion. `/g/{slug}` lives in `page.router` and `/player/{slug}` in
+    `player.router`; reading only the latter made this guard blind to exactly the flip it
+    exists to police -- it would have failed a correct change and passed a route that was
+    deleted from under it.
+
+    Fails if the constant names a path no router serves.
     """
-    served = {route.path for route in player.router.routes if isinstance(route, APIRoute)}
+    served = {
+        route.path
+        for router in (page.router, player.router)
+        for route in router.routes
+        if isinstance(route, APIRoute)
+    }
     assert qr.PLAYER_PATH_TEMPLATE in served, (
         f"the QR encodes {qr.PLAYER_PATH_TEMPLATE}, which this service does not serve; "
         f"it serves {sorted(served)}"
