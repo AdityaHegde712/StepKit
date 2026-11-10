@@ -171,6 +171,13 @@ class PageRow(Base):
         # Postgres does not index a foreign key automatically, and the guide-scoped
         # DELETE that AC1's cascade performs would otherwise scan the whole table.
         Index("ix_pages_guide_id", "guide_id"),
+        # `GET /blobs/{key}` asks "is this digest referenced by any page" on every
+        # image a scan loads -- a page plus eight images is nine requests, of which
+        # eight run this lookup. Without the index that is eight sequential scans of
+        # `pages` per scan, growing with every guide ever ingested. Not unique:
+        # content addressing means two guides built from the same manual share a
+        # digest, which is the deduplication D-011 exists for.
+        Index("ix_pages_image_blob_key", "image_blob_key"),
     )
 
 

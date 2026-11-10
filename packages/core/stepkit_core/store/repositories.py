@@ -49,7 +49,17 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Final, cast
 
-from sqlalchemy import ColumnElement, CursorResult, Delete, Table, delete, func, select, update
+from sqlalchemy import (
+    ColumnElement,
+    CursorResult,
+    Delete,
+    Table,
+    delete,
+    func,
+    literal,
+    select,
+    update,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from stepkit_core.clock import utc_now
@@ -600,6 +610,42 @@ class StageOutputRepository:
             select(PageRow).where(PageRow.guide_id == guide_id).order_by(PageRow.ordinal)
         )
         return [_row_to_page(row) for row in result.scalars()]
+
+    async def page_image_is_referenced(self, image_blob_key: str) -> bool:
+        """Whether any page in any guide names this blob as its image.
+
+        The question `GET /blobs/{key}` has to answer before it serves anything.
+        It is deliberately *not* scoped to a guide: the key is already a content
+        address, two guides built from the same manual share one, and the route has
+        no guide to scope by -- a document's `image_urls` carry the digest alone
+        (D-023.5 keeps blob keys out of the published payload entirely, so there is
+        no slug on the address a browser fetches).
+
+        What it buys is the property the route could not state before: a digest
+        that is not some page's image is unservable **by construction**, which
+        makes `guides.source_blob_key` -- the stranger's uploaded PDF, in the same
+        store under its own digest -- unreachable rather than merely unguessable.
+
+        `select 1 ... limit 1` and not a count: the answer is a boolean and the
+        index (`ix_pages_image_blob_key`) can satisfy it without touching a row.
+
+        **Total for any `str`, because the caller's argument is a URL path segment.**
+        `/blobs/{key}` passes whatever a stranger typed, and a NUL byte is the one
+        character Postgres `text` cannot hold -- asyncpg raises on the *parameter*,
+        before any statement runs, which turned a malformed key into a 500 and made it
+        tellable from the 404 every other refusal on that route gets (D-032.2). The
+        answer is not a guess: the `image_blob_key_is_a_digest` CHECK on `pages` means
+        no stored key contains one, so "no page names this" is exactly right. **Not** a
+        second spelling of the sha-256 charset rule -- that stays in
+        `LocalBlobStore._path` and has its own probe -- it is the one byte the driver
+        cannot carry.
+        """
+        if "\x00" in image_blob_key:
+            return False
+        result = await self._session.execute(
+            select(literal(1)).where(PageRow.image_blob_key == image_blob_key).limit(1)
+        )
+        return result.scalar_one_or_none() is not None
 
     async def list_regions(self, guide_id: uuid.UUID) -> list[Region]:
         """Regions belong to pages, so the guide scope is a join (domain/region.py)."""

@@ -26,6 +26,25 @@ charset with `re.fullmatch` before every join (D-015.4). A traversal attempt the
 raises `ValueError` inside the store and is answered by the same 404 a never-stored digest
 gets, rather than by a 422 that would confirm the shape of a valid key.
 
+**The namespace is scoped to what a document reaches, and that is a property of
+the database rather than of the key space.** This route served *any* key in the
+store. The key is a sha-256, so it is not enumerable -- but it is a confirmation
+oracle, and the M4 sweep used it to pull the original uploaded **PDF** back whole
+out of `guides.source_blob_key`: 42,875 bytes beginning `%PDF-1.7`, served with
+correct headers to an anonymous caller who merely held a copy of the document and
+could digest it. D-032.1 reasons only about how such a blob is *labelled*; the
+gap was scope, not headers. The handler now asks `pages.image_blob_key` whether
+anything references the digest and answers the standard 404 when nothing does, so
+`guides.source_blob_key` is unservable **by construction** rather than because
+nobody knows the digest.
+
+**The scope check is first, and its refusal is the one 404 this route has.** It
+runs before the stat, so a key that is in the store but is not a page image costs
+one indexed lookup and is answered exactly as a never-stored digest, a malformed
+digest and a traversal attempt are -- same status, same body, same headers. A
+distinguishable refusal would be the oracle this change exists to close, rebuilt
+one layer up.
+
 **`Cache-Control: immutable`, because the key is the content.** `LocalBlobStore.put`
 digests exactly the bytes it is handed, so the content under a key can never change and a
 year-long cache with an `ETag` equal to the key is not an optimism, it is arithmetic.
@@ -47,15 +66,17 @@ from __future__ import annotations
 import asyncio
 import os
 from pathlib import Path
-from typing import Final
+from typing import Annotated, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import FileResponse
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from stepkit_api.deps import public_read_slot, resources
+from stepkit_api.deps import public_read_slot, resources, session
 from stepkit_api.routers.player import _is_fresh
 from stepkit_core.adapters.blob import LocalBlobStore
 from stepkit_core.ports import BlobRef, BlobStore
+from stepkit_core.store.repositories import StageOutputRepository
 
 __all__ = [
     "ALLOWED_IMAGE_TYPES",
@@ -167,13 +188,31 @@ def _blob_headers(key: str, content_type: str) -> dict[str, str]:
         503: {"description": "Every public read slot is taken."},
     },
 )
-async def read_blob(request: Request, key: str) -> Response:
+async def read_blob(
+    request: Request, key: str, db: Annotated[AsyncSession, Depends(session)]
+) -> Response:
     """Serve one blob, with the headers that make it safe to put on this origin.
 
     No `pattern` on `key` on purpose: the store's own guard is the one that must hold,
     and a route-level copy would make a traversal attempt fail somewhere this handler
     cannot see -- which is how a guard stops having a probe (B-009).
+
+    The scope check is the first thing that happens and the last word on what this
+    route will serve. A malformed key reaches it too and matches nothing, so the
+    store's charset guard is still the one that refuses a traversal attempt when a
+    key gets past this -- D-032.2 is untouched, and `test_the_store_refuses_a_non
+    _digest_key_before_it_becomes_a_path` still observes it directly.
     """
+    async with db.begin():
+        # The session is released at the end of this block, not at the end of the
+        # response: a `FileResponse` streaming 128 KiB must not hold a connection
+        # from a pool of fifteen while it does (D-033.1, and `deps.py`).
+        referenced = await StageOutputRepository(db).page_image_is_referenced(key)
+    if not referenced:
+        # The same 404 as a never-stored digest, by construction: one sentence,
+        # one status, one set of headers, raised before any of them are computed.
+        raise HTTPException(status.HTTP_404_NOT_FOUND, NOT_FOUND_DETAIL)
+
     blobs = resources(request).blobs
     # `model_construct`, not `BlobRef(...)`: pydantic's pattern would be a second spelling
     # of the charset rule and would intercept exactly the input `_path` exists to refuse.

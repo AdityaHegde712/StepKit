@@ -22,11 +22,19 @@ from pathlib import Path
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from stepkit_api.routers.blobs import ALLOWED_IMAGE_TYPES, OCTET_STREAM, sniff_content_type
 from stepkit_core.adapters.blob import LocalBlobStore
-from stepkit_core.domain import PAGE_CONTENT_TYPE, Guide
+from stepkit_core.domain import (
+    PAGE_CONTENT_TYPE,
+    Guide,
+    GuideStatus,
+    Page,
+    generate_public_slug,
+)
 from stepkit_core.ports import BlobRef
+from stepkit_core.store.repositories import GuideRepository, StageOutput, StageOutputRepository
 
 pytestmark = pytest.mark.integration
 
@@ -39,6 +47,33 @@ PNG_1PX = bytes.fromhex(
     "890000000a49444154789c6360000002000100ffff03000006000557bfabd400"
     "00000049454e44ae426082"
 )
+
+
+async def _reference_as_a_page_image(db: AsyncSession, key: str) -> None:
+    """Make `key` reachable, by writing the row that makes any key reachable (D-036).
+
+    `GET /blobs/{key}` serves a digest only while some `pages.image_blob_key` names it,
+    so bytes written straight into the store are unreachable however they are labelled.
+    The three probes below are about *labelling* -- the content type, `nosniff`,
+    `Content-Disposition`, the `ETag` and the 304 -- so this row is the vehicle that
+    gets the bytes as far as the handler, and never the subject. It is written through
+    the repository the rasterize stage writes through, so it is the same row.
+
+    A page whose image is HTML is not a state the pipeline produces. It is exactly the
+    state the attachment branch exists for, and arranging it here is what keeps that
+    branch observed through the route rather than through a unit test of the sniffer.
+    """
+    guide = Guide(
+        source_filename="manual.pdf",
+        source_blob_key="b" * 64,
+        public_slug=generate_public_slug(),
+    )
+    page = Page(guide_id=guide.id, ordinal=1, width_px=1700, height_px=2200, image_blob_key=key)
+    async with db.begin():
+        await GuideRepository(db).create(guide)
+        await StageOutputRepository(db).replace(
+            guide.id, GuideStatus.RASTERIZED, StageOutput(rows=[page])
+        )
 
 
 async def test_every_image_url_in_a_document_actually_serves_bytes(
@@ -63,14 +98,19 @@ async def test_every_image_url_in_a_document_actually_serves_bytes(
 
 
 async def test_a_png_is_served_with_its_own_content_type_and_nosniff(
-    client: AsyncClient, blob_root: Path
+    client: AsyncClient, blob_root: Path, db: AsyncSession
 ) -> None:
     """M3 SEC L4, on the route that made it real.
 
     Red if `X-Content-Type-Options` is dropped, and red if the content type is taken from
     anywhere other than the bytes.
+
+    The bytes are a one-pixel PNG written straight into the store and then named by a
+    page row, because D-036 makes an unreferenced digest unreachable: the row is how
+    this blob reaches the handler whose labelling is under test.
     """
     ref = await LocalBlobStore(blob_root).put(PNG_1PX, PAGE_CONTENT_TYPE)
+    await _reference_as_a_page_image(db, ref.key)
 
     response = await client.get(f"/blobs/{ref.key}")
 
@@ -82,16 +122,23 @@ async def test_a_png_is_served_with_its_own_content_type_and_nosniff(
 
 
 async def test_bytes_that_are_not_an_allow_listed_image_arrive_as_an_attachment(
-    client: AsyncClient, blob_root: Path
+    client: AsyncClient, blob_root: Path, db: AsyncSession
 ) -> None:
-    """The source PDF lives in the same store under its own digest, and so would any
-    blob a future stage writes. A browser must never be invited to render one.
+    """A page image that is not an image must not be offered to a browser to render.
+
+    Scope (D-036) now keeps the uploaded source PDF off this route entirely -- it is no
+    longer *reachable*, which is stronger than being correctly labelled, and
+    `test_blob_scope.py` is where that is proven. This probe covers what scope cannot:
+    a digest a page row *does* name, whose bytes are not an allow-listed image. That
+    happens whenever the rasterizer's output is not what it should be, and it is the
+    last line between a stored blob and a content-sniffing browser.
 
     The body is HTML on purpose: it is the shape that turns a content-sniffing browser
     into a stored-XSS vector on this origin.
     """
     hostile = b"<html><body><script>alert(document.domain)</script></body></html>"
     ref = await LocalBlobStore(blob_root).put(hostile, "text/html")
+    await _reference_as_a_page_image(db, ref.key)
 
     response = await client.get(f"/blobs/{ref.key}")
 
@@ -185,14 +232,18 @@ def test_the_store_refuses_a_non_digest_key_before_it_becomes_a_path(blob_root: 
 
 
 async def test_a_repeat_scan_is_answered_304_and_the_key_is_the_validator(
-    client: AsyncClient, blob_root: Path
+    client: AsyncClient, blob_root: Path, db: AsyncSession
 ) -> None:
     """The key is a content hash, so the body under it can never change.
 
     Red if the `ETag` stops being derived from the key, and red if the conditional
     branch is removed.
+
+    The page row is the arrangement D-036 requires for the bytes to be served at all;
+    the validator and the 304 are what this observes.
     """
     ref = await LocalBlobStore(blob_root).put(PNG_1PX, PAGE_CONTENT_TYPE)
+    await _reference_as_a_page_image(db, ref.key)
 
     first = await client.get(f"/blobs/{ref.key}")
     again = await client.get(f"/blobs/{ref.key}", headers={"If-None-Match": first.headers["etag"]})

@@ -23,6 +23,13 @@ loopback (`docs/BUGLOG.md` B-019). `public_read_slot` is the missing dimension, 
 the three routers rather than written into the three handlers, so a fourth public read
 route inherits it by being mounted and not by somebody remembering.
 
+**Every public read now takes a connection, which is why the read bound is fifteen
+and not sixteen.** `/blobs/{key}` used to need none: it served any key in the store, so
+there was nothing to ask the database. Scoping it to keys a document's pages actually
+reference makes it a reader like the other two, and the sixteenth slot this module used
+to justify by that exemption would now be a request waiting on the pool instead of one
+being refused. See `MAX_CONCURRENT_PUBLIC_READS` below.
+
 **`If-None-Match` is not a bound.** `/player/{slug}`'s conditional fast path and
 `/blobs/{key}`'s `ETag` are credited in D-026.3 with making a repeat scan cheap, and they
 do -- *when the caller sends the header*. A caller who wants the bytes simply does not,
@@ -63,18 +70,26 @@ __all__ = [
 #: one phone opening one guide: `GET /g/{slug}` plus the eight `<img src="/blobs/...">`
 #: it carries. A browser opens at most six connections per origin over HTTP/1.1, so the
 #: real concurrency of a legitimate scan is 1 + 6 = **7**, and the images are served by
-#: `sendfile` in single-digit milliseconds. Sixteen is that worst case with room for two
-#: more phones on the same guide at the same instant, and it is the number a reviewer
+#: `sendfile` in single-digit milliseconds. Fifteen is that worst case with room for one
+#: more phone on the same guide at the same instant, and it is the number a reviewer
 #: should argue with if the demo ever grows a gallery.
 #:
-#: **Bounded above by the connection pool, not by memory.** `create_engine` leaves
-#: SQLAlchemy's defaults (`pool_size=5, max_overflow=10`), so fifteen is every database
-#: connection this process has. A read bound above that would let the public surface
-#: exhaust the pool and queue the rest, which is the state `/healthz` was measured in.
-#: Sixteen is one over that on purpose: `/blobs/{key}` needs no connection at all, so a
-#: slot count tuned to the pool would refuse image traffic that costs the database
-#: nothing.
-MAX_CONCURRENT_PUBLIC_READS: Final = 16
+#: **Bounded above by the connection pool, and now every public read needs one.**
+#: `create_engine` leaves SQLAlchemy's defaults (`pool_size=5, max_overflow=10`), so
+#: fifteen is every database connection this process has. This constant was **sixteen**,
+#: one over that, on the stated grounds that `/blobs/{key}` needed no connection at all.
+#: That was true of a route which served any key in the store, and it stopped being true
+#: the moment that route had to ask `pages.image_blob_key` whether the digest is one a
+#: document reaches. The reasoning did not survive the change, so the number does not
+#: either: fifteen, one slot per connection, so the semaphore refuses before the pool
+#: queues rather than after. That is the direction that matters -- a pool queue is
+#: invisible to the caller, and a 503 with `Retry-After` is not.
+#:
+#: The demo stays comfortably inside it: 1 + 6 = 7, against fifteen. And a slot and a
+#: connection are not the same duration even though they are now the same count --
+#: `blobs.py` closes its transaction before the `FileResponse` streams, so the
+#: connection goes back to the pool while the slot is still held.
+MAX_CONCURRENT_PUBLIC_READS: Final = 15
 
 #: How long a reader waits for a slot before being told to come back.
 #:
