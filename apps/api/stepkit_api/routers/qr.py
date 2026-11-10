@@ -48,7 +48,7 @@ import qrcode
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from stepkit_api.deps import resources, session
+from stepkit_api.deps import public_read_slot, resources, session
 from stepkit_api.routers.guides import NO_SUCH_GUIDE_DETAIL
 
 # Imported rather than restated: the RFC 9110 `If-None-Match` comparison is already
@@ -79,7 +79,10 @@ __all__ = [
     "router",
 ]
 
-router = APIRouter(tags=["qr"])
+#: The public read bound (`deps.py`). `render_png` is CPU work on the event loop and
+#: the response is a PNG an anonymous caller does not have to ask for twice, so this
+#: route belongs behind the same slot as the page and the blobs.
+router = APIRouter(tags=["qr"], dependencies=[Depends(public_read_slot)])
 
 #: Pixels per module in the rendered PNG. Eight keeps a version-4 symbol at 328 px --
 #: large enough to scan straight off a laptop screen, which is how this gets demonstrated

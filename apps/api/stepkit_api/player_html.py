@@ -28,12 +28,15 @@ it is instant on a phone over a hotspot.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 from html import escape
 from typing import Final
 
 from stepkit_core.domain import GuideDocument
 
 __all__ = [
+    "CONTENT_SECURITY_POLICY",
     "NOT_FOUND_BODY",
     "NO_INSTRUCTION_PLACEHOLDER",
     "NO_STEPS_BODY",
@@ -333,3 +336,48 @@ def render_not_found_page() -> str:
         f'<main><div class="empty-guide"><p>{_text(NOT_FOUND_BODY)}</p></div></main>'
     )
     return _document_shell("Not found", body)
+
+
+def _csp_hash(source: str) -> str:
+    """The CSP hash-source for an inline element whose body is exactly `source`.
+
+    A browser hashes the UTF-8 bytes between the tags, with nothing trimmed, so this
+    takes the same constant the renderer interpolates. Computed at import because `_CSS`
+    and `_JS` are module constants: there is no per-request work here and no nonce to
+    plumb through a response.
+    """
+    digest = hashlib.sha256(source.encode("utf-8")).digest()
+    return "'sha256-" + base64.b64encode(digest).decode("ascii") + "'"
+
+
+#: The policy both pages carry, on the 200 and on the 404 alike.
+#:
+#: **Defence in depth, not a fix for a known hole.** `_text` is the single funnel every
+#: attacker-derived string goes through and the M4 sweep could not break it. The policy
+#: is here because this origin also serves `/docs`, `/openapi.json`, `POST /guides` and
+#: `/blobs/{key}`, and because this project's history is seven audits and eleven
+#: instances of one guard trusted because the reasoning said it held -- so the second
+#: layer is the cheap one to have.
+#:
+#: **Exact hashes, no `unsafe-inline` and no nonce.** `_CSS` and `_JS` are constants, so
+#: the policy can name exactly those two bodies and nothing else. `default-src 'none'`
+#: means a missed source is a blocked source; `img-src 'self'` is the one thing the page
+#: actually loads (`/blobs/{key}`, same origin). `frame-ancestors 'none'` is what closes
+#: clickjacking, and `X-Frame-Options: DENY` from the middleware in `main.py` says the
+#: same thing to a browser too old to read this.
+#:
+#: **An edit to `_CSS` or `_JS` that forgets this is a red test, not a blank page.**
+#: `test_player_page.py` extracts the inline bodies out of the rendered output and
+#: recomputes their hashes, because a policy asserted only to be *present* is the
+#: eleventh instance of the defect above.
+CONTENT_SECURITY_POLICY: Final = "; ".join(
+    (
+        "default-src 'none'",
+        "img-src 'self'",
+        f"style-src {_csp_hash(_CSS)}",
+        f"script-src {_csp_hash(_JS)}",
+        "base-uri 'none'",
+        "form-action 'none'",
+        "frame-ancestors 'none'",
+    )
+)

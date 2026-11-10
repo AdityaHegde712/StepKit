@@ -12,8 +12,8 @@ the `CORRELATION_KEYS` finding under P0-11. A test that passes because the thing
 guards is missing is worse than no test, because it reports coverage it does not have.
 
 **What is asserted instead** is the property that is real today and stays true after
-Phase 2 lands: no module under `packages/core/stepkit_core/` imports a hosted-inference
-SDK or spells a hosted provider endpoint, and the shipped configuration template selects
+Phase 2 lands: no module under any of the three shipped packages imports a
+hosted-inference SDK or spells a hosted provider endpoint, and the shipped configuration template selects
 the fixture-replay client. That is a static check over the source, so it holds for every
 code path rather than for the paths a test happens to execute, and it needs no network,
 no credential and no `CI` environment variable to be meaningful.
@@ -114,23 +114,35 @@ def _imported_roots(source: str) -> Iterator[str]:
             yield node.module.split(".")[0]
 
 
-def test_core_imports_no_hosted_inference_sdk() -> None:
-    """`stepkit_core` may not import a hosted-model SDK anywhere (D-005).
+def test_no_shipped_module_imports_a_hosted_inference_sdk() -> None:
+    """No shipping package may import a hosted-model SDK anywhere (D-005).
 
-    Fails if any module under `packages/core/stepkit_core/` grows `import anthropic`,
-    `from openai import ...`, `import boto3` or any sibling of those. Proven by planting
-    exactly that import in a core module and watching this go red.
+    **This walked every tree but the one that matters** (M4 sweep, finding 3). It read
+    `CORE_PACKAGE_DIR` alone while both of its siblings read `SHIPPED_SOURCE_DIRS`, and
+    the composition root is `worker/stepkit_worker/stages.py` (D-027, HANDOFF section 3)
+    -- the exact file a hosted client gets wired into. So `import openai` there kept this
+    green, because the file was never read, *and* kept
+    `test_no_shipped_module_spells_a_hosted_model_endpoint` green, because an SDK knows
+    its own base URL and never spells it in the caller's source. The guard sat where it
+    could not see the place it governs.
+
+    Fails if any module under `packages/core/stepkit_core/`, `apps/api/stepkit_api/` or
+    `worker/stepkit_worker/` grows `import anthropic`, `from openai import ...`,
+    `import boto3` or any sibling of those. Proven by planting exactly that import in
+    `worker/stepkit_worker/stages.py` and watching this go red.
     """
     offences = [
         f"{path.relative_to(REPOSITORY_ROOT).as_posix()} imports {root!r}"
-        for path in _python_files(CORE_PACKAGE_DIR)
+        for source_dir in SHIPPED_SOURCE_DIRS
+        for path in _python_files(source_dir)
         for root in _imported_roots(path.read_text(encoding="utf-8"))
         if root in HOSTED_INFERENCE_SDK_ROOTS
     ]
     assert offences == [], (
-        "D-005 forbids a hosted model call from stepkit_core. A hosted client belongs "
-        "behind the VlmClient port in Phase 2, selected by VLM_CLIENT, and never imported "
-        f"by the core package itself: {offences}"
+        "D-005 forbids a hosted model call from shipping source. A hosted client belongs "
+        "behind the VlmClient port in Phase 2, selected by VLM_CLIENT, constructed at the "
+        "composition root and never imported by the packages themselves: "
+        f"{offences}"
     )
 
 

@@ -28,20 +28,34 @@ gets, rather than by a 422 that would confirm the shape of a valid key.
 
 **`Cache-Control: immutable`, because the key is the content.** `LocalBlobStore.put`
 digests exactly the bytes it is handed, so the content under a key can never change and a
-year-long cache with an `ETag` equal to the key is not an optimism, it is arithmetic. The
-bytes are read *before* the conditional check: a 304 decided first would answer a key that
-names nothing, which is a wrong answer dressed as a cheap one.
+year-long cache with an `ETag` equal to the key is not an optimism, it is arithmetic.
+
+**The file is streamed, never materialised** (M4 sweep, `docs/BUGLOG.md` B-019). This
+handler read the whole blob into memory and returned it as a `Response` body, so ~90
+bytes of anonymous request bought 130,724 bytes of resident memory and of response -- a
+~1450x amplifier, and roughly 75x cheaper in attacker bandwidth than the upload lever
+B-017 closed. It is a `FileResponse` now, which hands the socket the file. The old reason
+for reading everything first -- "a 304 decided first would answer a key that names
+nothing" -- is kept and is satisfied by a stat and a **16-byte** read: existence is still
+established before any header is set, and those first bytes are the ones the sniffer
+needs anyway. The route is additionally one of three mounted behind `public_read_slot`
+(`deps.py`), which is the bound on how many of these may be in flight at once.
 """
 
 from __future__ import annotations
 
+import asyncio
+import os
+from pathlib import Path
 from typing import Final
 
-from fastapi import APIRouter, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.responses import FileResponse
 
-from stepkit_api.deps import resources
+from stepkit_api.deps import public_read_slot, resources
 from stepkit_api.routers.player import _is_fresh
-from stepkit_core.ports import BlobRef
+from stepkit_core.adapters.blob import LocalBlobStore
+from stepkit_core.ports import BlobRef, BlobStore
 
 __all__ = [
     "ALLOWED_IMAGE_TYPES",
@@ -51,7 +65,9 @@ __all__ = [
     "router",
 ]
 
-router = APIRouter(tags=["blobs"])
+#: The public read bound (`deps.py`), mounted on the router and not written into the
+#: handler: a second route added to this module inherits it by being here.
+router = APIRouter(tags=["blobs"], dependencies=[Depends(public_read_slot)])
 
 #: One sentence for a missing digest, a malformed digest and a traversal attempt alike.
 NOT_FOUND_DETAIL: Final = "No content is stored at this address."
@@ -75,6 +91,11 @@ _JPEG_MAGIC: Final = b"\xff\xd8\xff"
 #: uses `ref.key` and nothing else -- so this is a placeholder and not a claim.
 _PROBE_CONTENT_TYPE: Final = OCTET_STREAM
 
+#: Enough for every signature `sniff_content_type` knows: 8 bytes for PNG, 3 for JPEG, 12
+#: for the RIFF container's `WEBP` form type. This number is the whole of B-019's fix --
+#: the handler still needs the first bytes, and it no longer needs the rest.
+_SNIFF_BYTES: Final = 16
+
 
 def sniff_content_type(data: bytes) -> str:
     """The allow-listed image type these bytes are, or `application/octet-stream`.
@@ -94,6 +115,47 @@ def sniff_content_type(data: bytes) -> str:
     return OCTET_STREAM
 
 
+class _BlobFileResponse(FileResponse):
+    """`FileResponse` with starlette's own validator and clock left off the wire.
+
+    `set_stat_headers` otherwise adds `last-modified` from the file's mtime and an `etag`
+    derived from mtime and size. The `etag` would be shadowed by ours anyway -- starlette
+    uses `setdefault` -- but `last-modified` would be a second, weaker validator on an
+    address whose `ETag` is a content hash, and it would state to every anonymous fetcher
+    when the blob was written. `content-length` is kept, because a client that knows the
+    length can tell a truncated transfer from a complete one.
+    """
+
+    def set_stat_headers(self, stat_result: os.stat_result) -> None:
+        self.headers.setdefault("content-length", str(stat_result.st_size))
+
+
+def _read_head(path: Path) -> bytes:
+    """The first `_SNIFF_BYTES` of a regular file, or `OSError` if there is not one.
+
+    Synchronous and separate so `asyncio.to_thread` has something to run: the handler
+    sits on the one event loop serving every other request, and both `Path.is_file` and
+    the open are blocking calls on a filesystem that may be a network mount.
+    """
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    with path.open("rb") as handle:
+        return handle.read(_SNIFF_BYTES)
+
+
+def _blob_headers(key: str, content_type: str) -> dict[str, str]:
+    """The headers every answer from this route carries, the 304 included."""
+    headers = {
+        "ETag": f'"{key}"',
+        "Cache-Control": CACHE_CONTROL,
+        # Mandatory on this route. See the module docstring.
+        "X-Content-Type-Options": "nosniff",
+    }
+    if content_type not in ALLOWED_IMAGE_TYPES:
+        headers["Content-Disposition"] = "attachment"
+    return headers
+
+
 @router.get(
     "/blobs/{key}",
     response_class=Response,
@@ -102,6 +164,7 @@ def sniff_content_type(data: bytes) -> str:
         200: {"content": {"image/png": {}}, "description": "The stored bytes."},
         304: {"description": "The client already holds these bytes."},
         404: {"description": "Nothing is stored under this key."},
+        503: {"description": "Every public read slot is taken."},
     },
 )
 async def read_blob(request: Request, key: str) -> Response:
@@ -115,23 +178,37 @@ async def read_blob(request: Request, key: str) -> Response:
     # `model_construct`, not `BlobRef(...)`: pydantic's pattern would be a second spelling
     # of the charset rule and would intercept exactly the input `_path` exists to refuse.
     ref = BlobRef.model_construct(key=key, content_type=_PROBE_CONTENT_TYPE)
+    if not isinstance(blobs, LocalBlobStore):
+        # The port promises bytes and not a path (D-015), so a store that is not a local
+        # directory is served the way this route always served it. There is exactly one
+        # implementation today (D-008), and this branch is what keeps D-011's R2 swap a
+        # change in `main.py` rather than a rewrite here.
+        return await _read_through_the_port(request, blobs, ref, key)
     try:
-        data = await blobs.get(ref)
+        path = blobs.path_for(ref)
+        head = await asyncio.to_thread(_read_head, path)
     except (OSError, ValueError) as exc:
         # `ValueError` is the store's charset refusal; `OSError` covers the absent file
         # and a key that happens to name a directory. One answer for all of them.
         raise HTTPException(status.HTTP_404_NOT_FOUND, NOT_FOUND_DETAIL) from exc
 
-    validator = f'"{key}"'
+    content_type = sniff_content_type(head)
+    headers = _blob_headers(key, content_type)
+    if _is_fresh(request.headers.get("if-none-match"), headers["ETag"]):
+        return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
+    return _BlobFileResponse(path, media_type=content_type, headers=headers)
+
+
+async def _read_through_the_port(
+    request: Request, blobs: BlobStore, ref: BlobRef, key: str
+) -> Response:
+    """The pre-B-019 path, for any `BlobStore` that is not a local directory."""
+    try:
+        data = await blobs.get(ref)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, NOT_FOUND_DETAIL) from exc
     content_type = sniff_content_type(data)
-    headers = {
-        "ETag": validator,
-        "Cache-Control": CACHE_CONTROL,
-        # Mandatory on this route. See the module docstring.
-        "X-Content-Type-Options": "nosniff",
-    }
-    if content_type not in ALLOWED_IMAGE_TYPES:
-        headers["Content-Disposition"] = "attachment"
-    if _is_fresh(request.headers.get("if-none-match"), validator):
+    headers = _blob_headers(key, content_type)
+    if _is_fresh(request.headers.get("if-none-match"), headers["ETag"]):
         return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
     return Response(content=data, media_type=content_type, headers=headers)

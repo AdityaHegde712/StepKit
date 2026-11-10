@@ -411,3 +411,48 @@ Cap entries at ~25 lines.
 `infra/docker-compose.yml:189` · `tests/test_infra.py` · planted `30s`, red: `assert 30.0 >= (120.0 + 60.0)`
 
 The same stop against the fixed value: **87.510 s**, exit **0**, `worker.stopped` written, the job `RASTERIZED | done` with its successor `LAID_OUT | pending` and nothing left `claimed`. The drain genuinely needed 87 s, which is why 60 s was not merely untidy.
+
+---
+
+### B-019 — The three routes a stranger reads from were bounded by nothing, and `/healthz` was the first thing to fall over  [phase 0 / task P0-13 / M4 SEC]
+
+| Field | Detail |
+| :--- | :--- |
+| **Symptom** | Measured against the running stack, from one host over loopback. A ~90-byte `GET /blobs/<key>` returned **130,724 bytes** — a ~1450x amplifier, and roughly **75x cheaper in attacker bandwidth** than the upload lever B-017 closed two days earlier. 100 concurrent anonymous GETs on a single key drove `/healthz` from **4.8 ms to 4.83 s**: 48% of the compose healthcheck's 10 s timeout, from one machine, with no authentication and nothing stored. The same flood reproduced in the test harness against `/g/{slug}`: a reader arriving mid-flood waited **3.98 s** for a page that takes tens of milliseconds idle. |
+| **Root Cause** | Two halves, and the pair is the finding. **(a) The asymmetry.** `POST /guides` — the one route where a stranger *spends* resources — is bounded five ways: a 25 MiB ceiling (D-025.2), a counting stream, a 4-slot semaphore, a 128 KiB/s floor rate and a derived read deadline (D-030). The three routes M4 added, where a stranger *extracts* resources, are bounded zero ways. Nobody decided that; the write edge was audited twice and the read edge was never asked the question, because "reads are cheap" is true per request and false per second. **(b) The control that was credited anyway.** `player.py` and D-026.3 credit the `If-None-Match` fast path with bounding the cost of a repeat scan, and `/blobs/{key}`'s content-hash `ETag` inherited that credit. Both are real optimisations and neither is a bound: **they fire only when the caller sends the header**, and a caller who wants the bytes does not. That is `MAX_CONCURRENT_UPLOADS` being credited with bounding duration (B-017) wearing a different hat. Compounding both: `read_blob` read the whole file into memory before answering, so the amplification was paid in resident bytes as well as in wire bytes; and `/healthz` drew from the same 15-connection pool (`pool_size=5, max_overflow=10`) as the routes under load, so the liveness signal was not independent of the thing it reports on. |
+| **Fix** | **One bound on the surface, not three patches.** `public_read_slot` (`deps.py`) is a dependency mounted on `blobs.router`, `page.router` and `qr.router`: 16 concurrent reads, 1.0 s of patience, then 503 with `Retry-After` through the one refusal shape (D-026.6). Sixteen is sized by the demo it must never refuse — a page plus eight images is at most seven concurrent over HTTP/1.1 — and sits one above the connection pool, because `/blobs/{key}` needs no connection at all. `read_blob` serves a `FileResponse`; the docstring's reason for reading first ("a 304 decided first would answer a key that names nothing") is satisfied by a stat and a **16-byte** read, which the magic-number sniffer (D-032.1) needs anyway. `/healthz` gets its own engine and therefore its own pool. Rejected: a rate-limit dependency (no new dependency), and three per-route bounds (a bound written into three handlers is three decisions, and the fourth route is whatever its author remembered). |
+| **Generalizable Rule** | **A cost control that only fires when the caller cooperates is an optimisation, not a bound.** Conditional requests, pagination defaults, client-side caching and compression all make the *well-behaved* case cheap and say nothing about the case that matters. Before crediting one in a decision record, finish the sentence "an attacker who declines to do X still gets —". And the sibling rule the asymmetry exposes: **audit the read surface and the write surface against the same question.** The instinct is to count what a stranger can *send* you, because that is where the bytes arrive; the cheaper lever is usually what they can make you *send them*. The measurement that settles it is bytes-out over bytes-in, per route, and the route that wins it is rarely the one with the upload form on it. |
+
+```diff
+-    data = await blobs.get(ref)          # the whole file, resident, per request
+-    return Response(content=data, ...)
++    head = await asyncio.to_thread(_read_head, path)   # 16 bytes, for the sniffer
++    return _BlobFileResponse(path, media_type=sniff_content_type(head), headers=headers)
+
+-router = APIRouter(tags=["blobs"])
++router = APIRouter(tags=["blobs"], dependencies=[Depends(public_read_slot)])
+
+-    engine = resources(request).engine        # /healthz, sharing the request pool
++    engine = resources(request).health_engine
+```
+`apps/api/stepkit_api/deps.py` · `routers/blobs.py` · `routers/page.py` · `routers/qr.py` · `main.py`
+
+**After, against the same live stack:** `/healthz` under the same 100 concurrent blob
+reads is **max 351 ms, median 36 ms** (idle: max 5.5 ms, median 5.0 ms) — down from
+4.83 s. All 100 flooders still got 200; the bound queues and drains, it does not refuse
+ordinary load. One scan — the page plus all eight images, issued concurrently — is
+**nine 200s in 56 ms**. The per-request amplification is unchanged at ~1151x and always
+will be: a picture is bigger than a request for it. What is bounded is how many of them
+are in flight.
+
+**The test that holds it is not "a seventeenth request gets 503."** That asserts a
+semaphore exists. `test_a_flood_of_anonymous_reads_cannot_queue_a_legitimate_reader`
+floods the page route with 1000 requests and measures what a *reader* experiences.
+Planted the revert — deleted `dependencies=[Depends(public_read_slot)]` from all three
+routers — and it went red: `a reader waited 3.90s behind a flood of 1000`, against 1.13 s
+with the bound and a 2.5 s threshold. **At the flood size first written (150) the planted
+revert stayed green at 0.57 s**, which is why the constant was measured rather than
+chosen, and is the reason this paragraph exists.
+
+---
+

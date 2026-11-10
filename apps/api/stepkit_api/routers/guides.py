@@ -43,7 +43,6 @@ store is an unauthenticated write primitive with a 4xx on it (D-021).
 from __future__ import annotations
 
 import asyncio
-import logging
 import time
 import uuid
 from collections.abc import AsyncGenerator
@@ -56,6 +55,7 @@ from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
 from stepkit_api.deps import resources, session
+from stepkit_api.refusals import refuse
 from stepkit_core.adapters.ingest.pdf import SOURCE_CONTENT_TYPE
 from stepkit_core.domain import Guide, GuideStatus, generate_public_slug
 from stepkit_core.pipeline.runner import enqueue_stage, publishable_summary
@@ -70,28 +70,13 @@ __all__ = [
     "upload_read_timeout_seconds",
 ]
 
-logger = logging.getLogger(__name__)
-
 router = APIRouter(tags=["guides"])
 
 
-def _refuse(code: int, detail: str, reason: str, **headers: str) -> HTTPException:
-    """Build a refusal and record that it happened, by a fixed reason token.
-
-    **Nothing a caller sent is logged.** The token is chosen here from a closed set, so
-    the line cannot be forged by a filename, a content type or a multipart boundary --
-    CR/LF and ANSI escapes in attacker-chosen strings are two of the five leaks
-    `docs/LESSONS.md` L-003 records, and a log line is where they land.
-
-    It exists because SEC1's exploitation loop is upload, poll, read, and step one left
-    no trace at all: a 4xx on this route was invisible to anything an operator could
-    look at afterwards. `reason` is `extra` rather than interpolated so a structured
-    sink (P0-11 AC4) can count by it.
-    """
-    logger.warning(
-        "upload refused (%s) with %d", reason, code, extra={"reason": reason, "status_code": code}
-    )
-    return HTTPException(code, detail, headers=headers or None)
+#: The one refusal helper, moved to `stepkit_api.refusals` by the M4 sweep so the public
+#: read bound in `deps.py` can reach it without an import cycle. The call sites here are
+#: unchanged; see that module for why there is exactly one of these.
+_refuse = refuse
 
 
 #: The multipart field the client puts the document in.

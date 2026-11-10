@@ -122,6 +122,24 @@ class LocalBlobStore:
         """
         return f"{self._base_url}/{self._path(ref.key).name}"
 
+    def path_for(self, ref: BlobRef) -> Path:
+        """Where these bytes are on this host, for a caller that can stream a file.
+
+        **Not on the `BlobStore` port, and deliberately so** (D-015, D-008). A presigned
+        R2 object has no path, so a port method would be one every future implementation
+        had to lie about. `/blobs/{key}` narrows to this class to use it and keeps the
+        read-the-bytes path for anything else, which is the only arrangement in which an
+        R2 swap is a change in `main.py` and nowhere else.
+
+        **The guard is still `_path`'s.** This performs the same charset re-check every
+        other join goes through and raises the same `ValueError`, so a key that reaches
+        here unvalidated is refused by the one rule D-015.4 names and not by a second
+        copy of it at the route (D-032.2). Existence is the caller's question: this
+        returns where the file would be, exactly as `url` returns where it would be
+        served.
+        """
+        return self._path(ref.key)
+
     def _path(self, key: str) -> Path:
         """The one place a key becomes a path, and the one place it is re-checked."""
         if not _KEY.fullmatch(key):

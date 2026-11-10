@@ -47,7 +47,7 @@ from typing import Annotated, Final
 from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from stepkit_api.deps import resources, session
+from stepkit_api.deps import public_read_slot, resources, session
 from stepkit_core.domain import (
     PUBLIC_SLUG_PATTERN,
     Guide,
@@ -74,7 +74,14 @@ __all__ = [
     "router",
 ]
 
-router = APIRouter(tags=["player"])
+# Behind the same public-read bound as `/g/{slug}`, `/blobs/{key}` and the QR route
+# (B-019, D-033). This route was left unmounted when that bound shipped, which left the
+# measured hole half-open: it is an equally anonymous read and it does *more* database
+# work per request than the HTML page, because it assembles the document without the
+# page's cheaper validator path. "The three routes M4 added" was the wrong frame -- the
+# property is "every anonymous read on this origin", and a bound mounted per-route is a
+# bound that the next route has to remember to ask for.
+router = APIRouter(tags=["player"], dependencies=[Depends(public_read_slot)])
 
 #: The two statuses a guide may be read at. Spelled as the set of what *is* servable and
 #: never as the complement of what is not: a new `GuideStatus` added to the enum must be

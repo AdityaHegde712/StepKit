@@ -29,8 +29,9 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response, 
 from fastapi.responses import HTMLResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from stepkit_api.deps import resources, session
+from stepkit_api.deps import public_read_slot, resources, session
 from stepkit_api.player_html import (
+    CONTENT_SECURITY_POLICY,
     clamp_step,
     parse_step,
     render_guide_page,
@@ -41,7 +42,9 @@ from stepkit_core.domain import PUBLIC_SLUG_PATTERN
 
 __all__ = ["HTML_SALT", "PAGE_PATH", "router"]
 
-router = APIRouter(tags=["player"])
+#: The public read bound (`deps.py`). On the router, so the page and anything later
+#: mounted beside it are bounded by being here rather than by being remembered.
+router = APIRouter(tags=["player"], dependencies=[Depends(public_read_slot)])
 
 PAGE_PATH: Final = "/g/{slug}"
 
@@ -49,6 +52,23 @@ PAGE_PATH: Final = "/g/{slug}"
 #: be handed the same `ETag`. They are different bodies at different addresses, and a
 #: shared validator is how a proxy serves one as the other.
 HTML_SALT: Final = "html"
+
+#: What both branches carry, identically.
+#:
+#: `X-Content-Type-Options` because the page embeds `<img src="/blobs/...">` from this
+#: origin and `/blobs` serves bytes derived from an anonymous upload -- it is the header
+#: that makes a sniffed blob a download rather than a script on this page.
+#:
+#: `Content-Security-Policy` is the second layer under `_text`, with the exact hashes of
+#: the one stylesheet and the one script this module emits (see `player_html.py`). It is
+#: on the **404 as well as the 200**, both because the refusal is a rendered page with
+#: the same stylesheet in it, and because D-026's rule that the two 404s are
+#: indistinguishable is a rule about headers as well as about the body: a policy on one
+#: branch only would be the oracle the wording is careful not to be.
+_PAGE_SECURITY_HEADERS: Final = {
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": CONTENT_SECURITY_POLICY,
+}
 
 
 @router.get(
@@ -90,7 +110,11 @@ async def read_guide_page(
         # The decision was made by the resolver and is not revisited; only the
         # representation changes. No `ETag` and no `Cache-Control`, exactly as the JSON
         # route's refusal carries none.
-        return HTMLResponse(render_not_found_page(), status_code=status.HTTP_404_NOT_FOUND)
+        return HTMLResponse(
+            render_not_found_page(),
+            status_code=status.HTTP_404_NOT_FOUND,
+            headers=dict(_PAGE_SECURITY_HEADERS),
+        )
 
     body = render_guide_page(document, clamp_step(requested, len(document.steps)))
     return HTMLResponse(
@@ -98,9 +122,6 @@ async def read_guide_page(
         headers={
             "ETag": resolved.validator,
             "Cache-Control": resolved.cache_control,
-            # The page embeds `<img src="/blobs/...">` from this origin, and `/blobs`
-            # serves bytes derived from an anonymous upload. Cheap, and it is the header
-            # that makes a sniffed blob a download rather than a script on this page.
-            "X-Content-Type-Options": "nosniff",
+            **_PAGE_SECURITY_HEADERS,
         },
     )

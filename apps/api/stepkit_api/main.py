@@ -36,16 +36,18 @@ from fastapi import APIRouter, FastAPI, Request
 from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
-from starlette.responses import HTMLResponse, JSONResponse
+from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
+from starlette.responses import HTMLResponse, JSONResponse, Response
 
-from stepkit_api.deps import AppResources, resources
+from stepkit_api.access_log import install_slug_redaction
+from stepkit_api.deps import MAX_CONCURRENT_PUBLIC_READS, AppResources, resources
 from stepkit_api.routers import blobs, guides, page, player, qr
 from stepkit_api.settings import ApiSettings
 from stepkit_core.adapters.blob import LocalBlobStore
 from stepkit_core.pipeline.runner import summarise_failure
 from stepkit_core.store.session import create_engine, create_session_factory
 
-__all__ = ["REDOC_VERSION", "SWAGGER_UI_VERSION", "create_app"]
+__all__ = ["BASELINE_SECURITY_HEADERS", "REDOC_VERSION", "SWAGGER_UI_VERSION", "create_app"]
 
 #: Exact versions, for the reason `pymupdf>=2.0,<3` is pinned (D-021.6, D-022).
 #:
@@ -88,6 +90,40 @@ DESCRIPTION: Final = (
     "and serves the published guide a QR code resolves to."
 )
 
+#: Set on every response that does not set them itself.
+#:
+#: These shipped at `blobs.py` and at `page.py`'s 200 and were absent from `page.py`'s
+#: 404 and from `qr.py`'s PNG -- neither exploitable, both explicit about their own
+#: content type, and together they made the header a per-route decision whose next
+#: instance was a coin flip. One middleware makes the *default* correct, which is the
+#: only form in which "every response carries it" is a property rather than a habit.
+#:
+#: The per-route headers stay exactly where they are: they are more specific, the
+#: middleware uses `setdefault`, and a route that has thought about its own framing or
+#: referrer must win over a blanket value.
+BASELINE_SECURITY_HEADERS: Final = {
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    # `frame-ancestors 'none'` in the player's CSP says the same thing to a browser that
+    # reads CSP; this is what says it to one that does not.
+    "X-Frame-Options": "DENY",
+}
+
+
+class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+    """`BASELINE_SECURITY_HEADERS` on every response, never overriding a route's own.
+
+    Proven on `/healthz`, which sets none of them itself -- so deleting this class goes
+    red somewhere no per-route header can mask the loss.
+    """
+
+    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
+        response = await call_next(request)
+        for name, value in BASELINE_SECURITY_HEADERS.items():
+            response.headers.setdefault(name, value)
+        return response
+
+
 health_router = APIRouter(tags=["health"])
 
 
@@ -98,7 +134,12 @@ async def healthz(request: Request) -> JSONResponse:
     `engine.connect()` rather than the request session, because this must work when the
     pool is empty and must not depend on a dependency that itself needs the database.
     """
-    engine = resources(request).engine
+    # The health engine, not the request engine: the two have separate pools, so a
+    # public read flood that occupies every request connection cannot make the liveness
+    # probe slow. Before this, `/healthz` was measured going from 4.8 ms to 4.83 s under
+    # 100 concurrent anonymous reads -- 48% of the compose healthcheck's 10 s timeout --
+    # which is a health signal that fails because of the load it is supposed to report.
+    engine = resources(request).health_engine
     try:
         async with engine.connect() as connection:
             await connection.execute(text("SELECT 1"))
@@ -125,11 +166,18 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         down at startup produces a 503 from `/healthz` rather than a container that will
         not boot and cannot say why.
         """
-        engine = create_engine(loaded.database_url.get_secret_value())
+        url = loaded.database_url.get_secret_value()
+        engine = create_engine(url)
+        # A second engine, and therefore a second pool, for `/healthz` alone. One idle
+        # connection is the whole cost; the alternative is a liveness probe that queues
+        # behind request traffic and reports the service down because it is busy.
+        health_engine = create_engine(url)
         application.state.resources = AppResources(
             settings=loaded,
             upload_slots=asyncio.Semaphore(guides.MAX_CONCURRENT_UPLOADS),
+            public_read_slots=asyncio.Semaphore(MAX_CONCURRENT_PUBLIC_READS),
             engine=engine,
+            health_engine=health_engine,
             session_factory=create_session_factory(engine),
             blobs=LocalBlobStore(loaded.core.blob_store_path),
         )
@@ -137,6 +185,13 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
             yield
         finally:
             await engine.dispose()
+            await health_engine.dispose()
+
+    # Here and not in the Dockerfile CMD: uvicorn configures logging before it imports
+    # this factory, so a filter attached now survives, and a deployment cannot lose the
+    # redaction by starting the service some other way. `--no-access-log` was rejected --
+    # see `access_log.py`.
+    install_slug_redaction()
 
     application = FastAPI(
         title=TITLE,
@@ -169,6 +224,8 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
             redoc_js_url=REDOC_JS_URL,
             with_google_fonts=False,
         )
+
+    application.add_middleware(SecurityHeadersMiddleware)
 
     application.include_router(guides.router)
     application.include_router(player.router)
