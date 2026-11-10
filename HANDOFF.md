@@ -7,11 +7,23 @@ not "fix" the ignore.
 
 ---
 
-## 1. There is a working demo. Start here.
+## 1. There is a working demo, and Phase 0 is complete. Start here.
 
-**Scan `scratchpad/DEMO-QR-sk204.png` with a phone on the same Wi-Fi.** It encodes
-`http://10.0.0.109:8000/g/s94m50ubgg7sdozu` and opens an eight-step assembly guide with
-real page images, swipe and arrow navigation, dark mode, and `?step=N` deep links.
+**Scan `data/demo/demo-qr.png` with a phone on the same Wi-Fi**, or regenerate everything
+with `uv run poe demo`. It opens an eight-step assembly guide with real page images,
+swipe and arrow navigation, dark mode, and `?step=N` deep links.
+
+**There are two players and both work.** The QR code points at the first one.
+
+| | | |
+| :--- | :--- | :--- |
+| FastAPI, server-rendered HTML | `:8000/g/{slug}` | what QR codes resolve to |
+| Next.js 15 (P0-13b) | `:3000/g/{slug}` | behind the `web` compose profile |
+
+Picking one is a one-line change to `PLAYER_PATH_TEMPLATE` plus the `player_base_url`
+alias, and deleting the loser costs nothing else. **This is deliberately left to you** --
+the Next.js player is the better artifact (real pinch and double-tap zoom, proven back
+button), the HTML player is one file with no Node toolchain. Neither is wrong.
 
 | | |
 | :--- | :--- |
@@ -72,10 +84,15 @@ b96bae5  feat(worker): claim, run and drain a stage without ever dropping a job
 | M1 Persistence & orchestration | P0-04..06 | **closed** |
 | M2 Pipeline stages | P0-07..09 | **closed** |
 | M3 Service surface | P0-02a, P0-10..12 | **closed** — INTEGRATION, SEC run; 2 Highs remediated |
-| M4 Client & CI | P0-13..15 | **effectively closed** — SEC run, 1 High + 3 Mediums remediated |
+| M4 Client & CI | P0-13..15 | **closed** — SEC run, 1 High + 3 Mediums remediated |
+| P0-13b Next.js player | — | **done** — 11 Playwright probes, 12 planted reverts |
 
-**P0-16 (test reorganisation) is cut from Phase 0** and moves to Phase 5.
-**P0-13b (the Next.js app) is deferred** — see §4.
+**P0-16 (test reorganisation) is cut from Phase 0** and moves to Phase 5 — the owner
+deferred it so files are not moved while findings are open, and findings are still open.
+
+**Phase 0 is complete.** Every remaining item in §5 needs a decision from you, a new
+dependency, or an API key — which is why the overnight run stopped where it did rather
+than inventing work.
 
 ---
 
