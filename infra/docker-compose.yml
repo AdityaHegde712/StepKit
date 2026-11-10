@@ -175,6 +175,52 @@ services:
       timeout: 10s
       retries: 12
       start_period: 15s
+    # -----------------------------------------------------------------------
+    # The resource ceiling the code already argues against (M3 sweep).
+    # -----------------------------------------------------------------------
+    # `routers/guides.py` justifies `MAX_CONCURRENT_UPLOADS = 4` as "~200 MiB of
+    # worst-case resident bytes, which fits inside the 512 MiB a free-tier container
+    # gets (D-012)". Until this block existed, compose granted no such limit: the
+    # sizing argument was made against a bound that did not exist in the deployment
+    # that shipped. `tests/test_infra.py` now reads these numbers and the constants
+    # they have to cover, so the comment and the file that decides cannot drift.
+    #
+    # Inspected before this block: `CapAdd=<none> CapDrop=<none> SecurityOpt=<none>
+    # ReadonlyRootfs=false mem=0 pids=<none> cpus=0`. Non-root held and nothing else
+    # did: the default capability set, a writable `/`, setuid escalation, and no
+    # memory, CPU or PID ceiling at all.
+    #
+    # `postgres` is deliberately NOT given a `mem_limit`. A database with a ceiling
+    # it was not tuned for (shared_buffers, work_mem, maintenance_work_mem are all at
+    # their defaults here) fails worse than one with none: the OOM killer takes the
+    # postmaster mid-transaction instead of a query returning an error.
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    # The image carries `PYTHONDONTWRITEBYTECODE=1`, the venv is built at image time
+    # and the only directory either process writes is the `blobs` volume -- which
+    # stays writable, because a volume mount is not part of the read-only root.
+    read_only: true
+    # Starlette spools a multipart file part into a `SpooledTemporaryFile`, which
+    # rolls over to `tempfile.gettempdir()` above 1 MiB, and MuPDF wants scratch
+    # space. Both land here. tmpfs pages are charged to the container's memory
+    # cgroup, so `mem_limit` bounds this too -- it is not a second, unbounded store.
+    tmpfs: ["/tmp"]
+    # 512 MiB: D-012's free-tier container, and the number `guides.py` already names.
+    # Measured idle RSS is 156 MiB; `MAX_CONCURRENT_UPLOADS * 2 * MAX_UPLOAD_BYTES`
+    # is 200 MiB of admitted bodies on top of it (the x2 is `await upload.read()`
+    # holding the bytes while `blobs.put` holds them again). 356 MiB of worst case
+    # inside 512 MiB.
+    mem_limit: 512m
+    # 1.5 of the host's cores. The API is one uvicorn worker on one event loop, so
+    # this is a ceiling on the thread pool and on onnxruntime's pools, not a quota
+    # the steady state approaches -- measured CPU at idle is 0.13%.
+    cpus: 1.5
+    # **512, not 256.** Measured task count at idle is 132: the interpreter, the
+    # default `to_thread` executor and the thread pools `onnxruntime` starts because
+    # it is in PyMuPDF 2.0's dependency closure (D-022). A 256 ceiling is 1.9x the
+    # idle count and would be hit by ordinary burst traffic, which is a self-inflicted
+    # outage rather than a bound. 512 is ~3.9x idle and still refuses a fork bomb.
+    pids_limit: 512
     restart: unless-stopped
 
   # -------------------------------------------------------------------------
@@ -229,6 +275,51 @@ services:
     #
     # `tests/test_infra.py` reads this value and the ingest constant and asserts the
     # relation, so the two halves of one number cannot drift apart again in silence.
+    # -----------------------------------------------------------------------
+    # The resource ceiling the code already argues against (M3 sweep).
+    # -----------------------------------------------------------------------
+    # `routers/guides.py` justifies `MAX_CONCURRENT_UPLOADS = 4` as "~200 MiB of
+    # worst-case resident bytes, which fits inside the 512 MiB a free-tier container
+    # gets (D-012)". Until this block existed, compose granted no such limit: the
+    # sizing argument was made against a bound that did not exist in the deployment
+    # that shipped. `tests/test_infra.py` now reads these numbers and the constants
+    # they have to cover, so the comment and the file that decides cannot drift.
+    #
+    # Inspected before this block: `CapAdd=<none> CapDrop=<none> SecurityOpt=<none>
+    # ReadonlyRootfs=false mem=0 pids=<none> cpus=0`. Non-root held and nothing else
+    # did: the default capability set, a writable `/`, setuid escalation, and no
+    # memory, CPU or PID ceiling at all.
+    #
+    # `postgres` is deliberately NOT given a `mem_limit`. A database with a ceiling
+    # it was not tuned for (shared_buffers, work_mem, maintenance_work_mem are all at
+    # their defaults here) fails worse than one with none: the OOM killer takes the
+    # postmaster mid-transaction instead of a query returning an error.
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    # The image carries `PYTHONDONTWRITEBYTECODE=1`, the venv is built at image time
+    # and the only directory either process writes is the `blobs` volume -- which
+    # stays writable, because a volume mount is not part of the read-only root.
+    read_only: true
+    # Starlette spools a multipart file part into a `SpooledTemporaryFile`, which
+    # rolls over to `tempfile.gettempdir()` above 1 MiB, and MuPDF wants scratch
+    # space. Both land here. tmpfs pages are charged to the container's memory
+    # cgroup, so `mem_limit` bounds this too -- it is not a second, unbounded store.
+    tmpfs: ["/tmp"]
+    # **768 MiB, not the API's 512.** The worker's worst case is not a request body,
+    # it is one page render: `MAX_PDF_BYTES` (64 MiB) stays resident for the whole
+    # ingest while `MAX_PIXELS` (40 M) permits a pixmap of 40M x 3 bytes = ~115 MiB,
+    # plus the encoded PNG. On measured idle RSS of 151 MiB that is ~340 MiB, and
+    # 512 MiB would leave 170 MiB for the PNG buffer and the blob write -- close
+    # enough that a legitimate 40 Mpx manual could be the thing OOM-killed, which
+    # leaves a job `claimed` until the visibility timeout (the failure shape
+    # `loop.py` calls the worst this project has). `tests/test_infra.py` asserts the
+    # relation against those two constants.
+    mem_limit: 768m
+    # MuPDF renders in a thread via `asyncio.to_thread` and is uninterruptible C
+    # (D-021's consequence note). A ceiling here is what keeps a runaway render from
+    # taking the host rather than the container.
+    cpus: 1.5
+    pids_limit: 512
     stop_grace_period: 180s
     restart: unless-stopped
 

@@ -33,7 +33,13 @@ import pytest
 
 import stepkit_api.main
 import stepkit_worker.__main__
-from stepkit_core.adapters.ingest.pdf import INGEST_TIMEOUT_SECONDS
+from stepkit_api.routers.guides import MAX_CONCURRENT_UPLOADS
+from stepkit_api.settings import MAX_UPLOAD_BYTES_DEFAULT
+from stepkit_core.adapters.ingest.pdf import (
+    INGEST_TIMEOUT_SECONDS,
+    MAX_PDF_BYTES,
+    MAX_PIXELS,
+)
 from stepkit_core.settings import BLOB_STORE_PATH_ENV_VAR, load_settings
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
@@ -435,4 +441,174 @@ def test_no_service_but_the_api_and_the_player_is_published_on_every_interface()
     assert not exposed, (
         f"these mappings publish on every interface: {exposed}. Only "
         f"{sorted(PUBLICLY_BOUND_SERVICES)} are reached from another device."
+    )
+
+
+# --------------------------------------------------------------------------- M3 / D-012
+
+
+#: What one container holds before it does any work, measured on the running stack with
+#: `docker stats --no-stream` immediately after `up --force-recreate`: `stepkit-api-1
+#: 156.2MiB`, `stepkit-worker-1 151.4MiB`. Rounded up to 256 MiB, because what this has
+#: to cover is "the interpreter, the venv and onnxruntime's resident footprint plus some
+#: slack", and a headroom figure tighter than the thing it covers is a ceiling that
+#: fires on the first legitimate request.
+RESIDENT_BASELINE_BYTES = 256 * 1024 * 1024
+
+#: `fitz.Pixmap` over `csRGB` with no alpha, which is what `_render_page` asks for. The
+#: samples buffer is the dominant allocation in a render, and `MAX_PIXELS` is the only
+#: thing bounding it.
+BYTES_PER_RGB_PIXEL = 3
+
+#: `512m`, `1g`, `1073741824`. Compose accepts all three spellings for `mem_limit`.
+MEMORY_SUFFIXES = {"b": 1, "k": 1024, "m": 1024**2, "g": 1024**3}
+
+
+def parse_memory(value: str) -> int:
+    """`512m` as a byte count, refusing a spelling this parser does not understand.
+
+    The refusal matters more than the arithmetic. A parser that returned 0 for a
+    spelling it could not read would make every assertion below fail loudly, which is
+    the safe direction -- but one that fell back to a large number would make them pass,
+    and that is the green-by-absence shape this module's docstring is about.
+    """
+    text = value.strip().strip("\"'").lower()
+    if text.isdigit():
+        return int(text)
+    number, suffix = text[:-1], text[-1:]
+    assert number.isdigit() and suffix in MEMORY_SUFFIXES, f"unparsable memory value {value!r}"
+    return int(number) * MEMORY_SUFFIXES[suffix]
+
+
+def service_keys() -> dict[str, dict[str, str]]:
+    """Every `service -> {key: value}` the compose file sets at a service's own indent.
+
+    Text, not YAML, for the reason the module docstring gives. Nested mappings (`build`,
+    `environment`, `healthcheck`) sit two indents deeper and are skipped by the pattern,
+    so what comes back is exactly the per-service scalars -- which is what every
+    assertion below reads. The extractor asserts it found a key this file has carried
+    since P0-11 before returning anything.
+    """
+    service = ""
+    found: dict[str, dict[str, str]] = {}
+    for line in compose_text().splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        header = COMPOSE_SERVICE.match(line)
+        if header:
+            service = header.group(1)
+            found.setdefault(service, {})
+            continue
+        scalar = re.match(r"^    ([a-z_]+):\s*(\S.*?)\s*$", line)
+        if service and scalar:
+            found[service][scalar.group(1)] = scalar.group(2)
+    assert found.get("worker", {}).get("stop_grace_period") == "180s", (
+        "the per-service scalar extractor has stopped finding keys this file carries"
+    )
+    return found
+
+
+def test_the_api_memory_ceiling_covers_every_upload_it_admits_at_once() -> None:
+    """`guides.py` sizes `MAX_CONCURRENT_UPLOADS` against a container limit; this is it.
+
+    That module justifies four slots as "~200 MiB of worst-case resident bytes, which
+    fits inside the 512 MiB a free-tier container gets (D-012)". Compose granted no
+    limit at all -- `docker inspect` reported `mem=0` -- so the sizing argument was made
+    against a bound that did not exist in the deployment that shipped, and a runaway
+    renderer took the host rather than the container.
+
+    The doubling is `await upload.read()` holding the body while `blobs.put` holds it
+    again; the baseline is measured, not guessed (see `RESIDENT_BASELINE_BYTES`).
+
+    Fails if `mem_limit` is lowered or removed from `api`, **and** if
+    `MAX_CONCURRENT_UPLOADS` or `MAX_UPLOAD_BYTES_DEFAULT` is raised without it moving --
+    which is the half a bare "mem_limit is set" assertion would stay green for.
+    """
+    limit = parse_memory(service_keys()["api"]["mem_limit"])
+
+    admitted = MAX_CONCURRENT_UPLOADS * 2 * MAX_UPLOAD_BYTES_DEFAULT
+
+    assert limit >= admitted + RESIDENT_BASELINE_BYTES, (
+        f"api mem_limit is {limit / 1024**2:.0f} MiB. {MAX_CONCURRENT_UPLOADS} "
+        f"concurrent uploads of {MAX_UPLOAD_BYTES_DEFAULT / 1024**2:.0f} MiB are held "
+        f"twice each ({admitted / 1024**2:.0f} MiB) on top of a measured "
+        f"{RESIDENT_BASELINE_BYTES / 1024**2:.0f} MiB resident baseline."
+    )
+
+
+def test_the_worker_memory_ceiling_covers_the_largest_page_its_own_bounds_admit() -> None:
+    """The worker's worst case is a render, not a request body, and it is the larger one.
+
+    `MAX_PDF_BYTES` stays resident for the whole ingest (D-021.1 checks it the moment
+    the source is fetched) while `MAX_PIXELS` permits a 40 Mpx page, whose RGB samples
+    buffer MuPDF allocates inside a thread. Those two constants are the only things
+    bounding a worker's resident bytes, so they are what its ceiling has to cover.
+
+    Fails if `mem_limit` is lowered or removed from `worker`, and if `MAX_PIXELS` or
+    `MAX_PDF_BYTES` is raised without it moving.
+    """
+    limit = parse_memory(service_keys()["worker"]["mem_limit"])
+
+    render = MAX_PDF_BYTES + MAX_PIXELS * BYTES_PER_RGB_PIXEL
+
+    assert limit >= render + RESIDENT_BASELINE_BYTES, (
+        f"worker mem_limit is {limit / 1024**2:.0f} MiB. One page at MAX_PIXELS is "
+        f"{MAX_PIXELS * BYTES_PER_RGB_PIXEL / 1024**2:.0f} MiB of samples beside a "
+        f"{MAX_PDF_BYTES / 1024**2:.0f} MiB source, on a measured "
+        f"{RESIDENT_BASELINE_BYTES / 1024**2:.0f} MiB resident baseline."
+    )
+
+
+@pytest.mark.parametrize("service", ["api", "worker"])
+def test_the_python_services_drop_every_capability_and_cannot_regain_one(service: str) -> None:
+    """`docker inspect` reported `CapDrop=<none> SecurityOpt=<none>` on both.
+
+    Non-root (`USER stepkit` in both Dockerfiles) held, and nothing else did: the
+    containers kept the default capability set and could regain privilege through a
+    setuid binary in the base image. Neither process calls a privileged syscall -- one
+    binds 8000 as a non-root user inside its own network namespace, the other opens a
+    socket to Postgres and writes a volume.
+
+    Fails if either key is removed from either service, or if `cap_drop` is narrowed to
+    anything other than everything.
+    """
+    keys = service_keys()[service]
+
+    assert keys.get("cap_drop") == '["ALL"]', keys.get("cap_drop")
+    assert keys.get("security_opt") == '["no-new-privileges:true"]', keys.get("security_opt")
+
+
+@pytest.mark.parametrize("service", ["api", "worker"])
+def test_a_writable_root_is_not_how_either_service_gets_its_scratch_space(service: str) -> None:
+    """`read_only: true` is only safe because the two things that write have somewhere.
+
+    Starlette rolls a multipart file part over to `tempfile.gettempdir()` above 1 MiB
+    and MuPDF wants scratch, so `/tmp` must be a tmpfs; the worker writes page images to
+    `/app/data/blobs`, which is a named volume and stays writable through a read-only
+    root. Asserting `read_only` on its own would be asserting a setting that breaks
+    uploads.
+
+    Fails if `read_only` is dropped, and if `tmpfs` is dropped while it stays -- which is
+    the combination that comes up healthy and then 500s on the first upload.
+    """
+    keys = service_keys()[service]
+
+    assert keys.get("read_only") == "true", keys.get("read_only")
+    assert keys.get("tmpfs") == '["/tmp"]', keys.get("tmpfs")
+    # Measured task count at idle is 132 on both containers, so a 256 ceiling is 1.9x
+    # the steady state and would be reached by ordinary burst traffic.
+    assert int(keys["pids_limit"]) >= 256, keys.get("pids_limit")
+
+
+def test_the_database_is_deliberately_left_without_a_memory_ceiling() -> None:
+    """The one service that must not get one, asserted so it is a decision not a gap.
+
+    `shared_buffers`, `work_mem` and `maintenance_work_mem` are all at their defaults
+    here. A ceiling the server was not tuned for does not make a query fail, it makes
+    the OOM killer take the postmaster mid-transaction -- a worse failure than none.
+
+    Fails if somebody tidies this up by giving every service the same block.
+    """
+    assert "mem_limit" not in service_keys()["postgres"], (
+        "postgres has acquired a mem_limit. See this test's docstring before removing it."
     )
