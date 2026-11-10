@@ -1,0 +1,70 @@
+@import "tailwindcss";
+
+/*
+ * Light and dark are two token sets on `:root`, switched by `prefers-color-scheme`.
+ * `body` carries an EXPLICIT background (AC5): without one the page paints the UA
+ * default white behind a dark-mode layout for the frame before paint settles, which on a
+ * phone in a dim room is the whole first impression of the scan.
+ */
+:root {
+  --bg: #f6f6f7;
+  --surface: #ffffff;
+  --fg: #16181d;
+  --muted: #5c6270;
+  --line: #d9dce3;
+  --accent: #2f6df6;
+  --stage: #eceef2;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #121212;
+    --surface: #1b1c1f;
+    --fg: #ecedf0;
+    --muted: #9aa1ae;
+    --line: #2d2f36;
+    --accent: #6f9cff;
+    --stage: #0c0c0d;
+  }
+}
+
+html {
+  color-scheme: light dark;
+  /*
+   * The page itself never zooms: zoom is implemented on the image (AC3) so it can be
+   * observed, and a page that also zooms makes "no horizontal scroll" meaningless.
+   */
+  touch-action: pan-y;
+}
+
+body {
+  background: var(--bg);
+  color: var(--fg);
+  margin: 0;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  /*
+   * Deliberately NOT `overflow-x: hidden`. Hiding the overflow would make the AC4 probe
+   * green for any layout, including a broken one -- the exact vacuous-test shape this
+   * project keeps finding. The layout has to actually fit 390px.
+   */
+  overscroll-behavior-y: contain;
+}
+
+/*
+ * The zoom stage. `touch-action: none` hands every touch to the handler: without it the
+ * browser claims the gesture for its own pan/zoom and neither the swipe nor the pinch
+ * ever reaches JavaScript.
+ */
+.stage {
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  overflow: hidden;
+  background: var(--stage);
+}
+
+.stage img {
+  -webkit-user-drag: none;
+  user-select: none;
+  will-change: transform;
+}

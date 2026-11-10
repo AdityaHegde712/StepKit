@@ -1,0 +1,9 @@
+# Next.js build output and local dependency tree. The repository-root .gitignore also
+# covers both; this file keeps the app self-contained for anyone working inside it.
+/node_modules/
+/.next/
+/out/
+/test-results/
+/playwright-report/
+next-env.d.ts
+*.tsbuildinfo

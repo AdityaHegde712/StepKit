@@ -250,9 +250,18 @@ services:
       dockerfile: infra/web.Dockerfile
     image: stepkit-web:local
     environment:
-      # What the player calls, and what a QR code encodes. Both come from `.env` because
-      # a QR scanned on a phone cannot resolve `localhost` (see `.env.example`).
-      API_BASE_URL: ${API_BASE_URL}
+      # **Two API origins, and they are not interchangeable.** The server component
+      # fetches `/player/{slug}` from inside this container, where `localhost` is this
+      # container and the API answers on its compose service name. Literal, not
+      # interpolated: there is no deployment of this file in which the sidecar API is
+      # reachable from here under any other name, and a key in `.env` that must never be
+      # changed is a key somebody will change.
+      API_BASE_URL: http://api:8000
+      # What the `<img>` tags a PHONE loads point at. Same origin the QR code encodes,
+      # for the same reason: a phone resolves `localhost` to itself. Get this wrong and
+      # the page renders perfectly with eight broken images -- which is the failure
+      # nobody notices until a phone tries it.
+      API_PUBLIC_BASE_URL: ${PLAYER_BASE_URL}
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL}
     ports:
       - "3000:3000"

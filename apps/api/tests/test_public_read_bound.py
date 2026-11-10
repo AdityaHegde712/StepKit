@@ -66,6 +66,9 @@ FLOOD = 1000
 #: threshold would otherwise get flaky.
 READER_DEADLINE_SECONDS = 2.5
 
+#: One Windows timer tick. See the tolerance in the 503 probe below.
+_CLOCK_TOLERANCE_SECONDS = 0.02
+
 _IMAGE_SOURCE = re.compile(r'src="(/blobs/[0-9a-f]+)"')
 
 
@@ -199,7 +202,15 @@ async def test_a_read_with_no_slot_free_is_a_503_that_says_when_to_come_back(
 
     assert response.status_code == 503, response.text
     assert response.headers["retry-after"] == "1"
-    assert elapsed >= PUBLIC_READ_SLOT_WAIT_SECONDS
+    # Tolerance, not slack. `asyncio.wait_for`'s deadline and `perf_counter` are two
+    # different clocks, and on Windows the timer granularity is ~15.6 ms -- a refusal
+    # measured at 0.9929 s against a 1.0 s wait is the scheduler rounding, not the bound
+    # firing early. Asserting bare `>=` makes this test report on the host's clock
+    # roughly one run in a few hundred, which is a test that fails for a reason nobody
+    # can fix. The property is "the caller waited out the slot wait rather than being
+    # refused on the spot", and one tick of tolerance keeps exactly that: an
+    # instant refusal is ~0 s, three orders of magnitude away from this bound.
+    assert elapsed >= PUBLIC_READ_SLOT_WAIT_SECONDS - _CLOCK_TOLERANCE_SECONDS
     assert "no_public_read_slot" in [record.__dict__.get("reason") for record in caplog.records]
 
 

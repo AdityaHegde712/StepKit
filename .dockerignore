@@ -50,8 +50,16 @@ coverage.xml
 # --- Node, for infra/web.Dockerfile ------------------------------------------
 # `node_modules` is reinstalled inside the image from the lockfile; a host copy is
 # platform-specific and defeats the layer cache on every build.
+#
+# **Both the root-anchored and the `**/` form.** A bare `node_modules/` matches only
+# `./node_modules`, and the only one that exists is `apps/web/node_modules` -- so the
+# rule that was written to keep a few hundred megabytes out of the build context was
+# excluding a directory that does not exist while shipping the one that does. Same
+# shape as L1 in the M3 sweep, which found `.env` ignored only at the root.
 node_modules/
+**/node_modules/
 .next/
+**/.next/
 out/
 dist/
 *.tsbuildinfo

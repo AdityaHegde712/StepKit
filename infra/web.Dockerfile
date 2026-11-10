@@ -15,16 +15,22 @@
 #
 # Base image pinned to an exact patch tag, matching the policy in `api.Dockerfile`.
 # Node 22 is the active LTS line that Next.js 15 supports.
+#
+# **22.23.4 and not 22.11.0, and the patch is load-bearing.** Tailwind v4's
+# `@tailwindcss/node` `require()`s an ES module, which Node refuses before 22.12 with
+# `ERR_REQUIRE_ESM`. 22.11.0 built nothing: the host builds fine on Node 24, so this
+# failed only inside the container -- which is the whole reason the image gets built and
+# not just reasoned about.
 
 # ------------------------------------------------------------------------ deps
-FROM node:22.11.0-bookworm-slim AS deps
+FROM node:22.23.4-bookworm-slim AS deps
 WORKDIR /app/apps/web
 # Manifests first: the dependency install layer survives every source-only change.
 COPY apps/web/package.json apps/web/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci
 
 # ----------------------------------------------------------------------- build
-FROM node:22.11.0-bookworm-slim AS builder
+FROM node:22.23.4-bookworm-slim AS builder
 WORKDIR /app/apps/web
 COPY --from=deps /app/apps/web/node_modules ./node_modules
 COPY apps/web ./
@@ -34,7 +40,7 @@ ENV NEXT_TELEMETRY_DISABLED=1
 RUN npm run build
 
 # --------------------------------------------------------------------- runtime
-FROM node:22.11.0-bookworm-slim AS runtime
+FROM node:22.23.4-bookworm-slim AS runtime
 WORKDIR /app
 ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1 \
