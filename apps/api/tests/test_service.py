@@ -205,6 +205,12 @@ async def test_the_openapi_schema_generates_and_describes_every_route(
         # an equality over the whole route table.
         "/guides/{guide_id}/qr.png",
         "/player/{slug}",
+        # P0-13, added for the same reason and on the same terms: `/g/{slug}` is the
+        # server-rendered player page a QR code is meant to open, and `/blobs/{key}`
+        # serves the bytes every `image_urls` entry in a document addresses. The
+        # assertion is still an equality over the whole route table.
+        "/g/{slug}",
+        "/blobs/{key}",
         "/healthz",
     }, sorted(schema["paths"])
     assert "202" in schema["paths"]["/guides"]["post"]["responses"]

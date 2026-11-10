@@ -39,7 +39,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from starlette.responses import HTMLResponse, JSONResponse
 
 from stepkit_api.deps import AppResources, resources
-from stepkit_api.routers import guides, player, qr
+from stepkit_api.routers import blobs, guides, page, player, qr
 from stepkit_api.settings import ApiSettings
 from stepkit_core.adapters.blob import LocalBlobStore
 from stepkit_core.pipeline.runner import summarise_failure
@@ -172,6 +172,9 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
 
     application.include_router(guides.router)
     application.include_router(player.router)
+    # P0-13. `/g/{slug}` is the page a scan opens; `/blobs/{key}` is every picture on it.
+    application.include_router(page.router)
+    application.include_router(blobs.router)
     application.include_router(qr.router)
     application.include_router(health_router)
     return application

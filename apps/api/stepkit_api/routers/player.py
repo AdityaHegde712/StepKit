@@ -41,21 +41,38 @@ of that work starts. The bound on the work itself is `MAX_DOCUMENT_STEPS`, in
 from __future__ import annotations
 
 import hashlib
+from dataclasses import dataclass
 from typing import Annotated, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from stepkit_api.deps import resources, session
-from stepkit_core.domain import PUBLIC_SLUG_PATTERN, GuideDocument, GuideStatus
+from stepkit_core.domain import (
+    PUBLIC_SLUG_PATTERN,
+    Guide,
+    GuideDocument,
+    GuideStatus,
+    GuideVersion,
+)
 from stepkit_core.pipeline.draft import DraftInvalid, assemble_document
+from stepkit_core.ports import BlobStore
 from stepkit_core.store.repositories import (
     GuideRepository,
     GuideVersionRepository,
     StageOutputRepository,
 )
 
-__all__ = ["DRAFT_CACHE_CONTROL", "PUBLISHED_CACHE_CONTROL", "SERVABLE_STATUSES", "router"]
+__all__ = [
+    "DRAFT_CACHE_CONTROL",
+    "NOT_FOUND_DETAIL",
+    "PUBLISHED_CACHE_CONTROL",
+    "SERVABLE_STATUSES",
+    "ResolvedGuide",
+    "document_for",
+    "resolve_guide",
+    "router",
+]
 
 router = APIRouter(tags=["player"])
 
@@ -103,6 +120,72 @@ def _is_fresh(header: str | None, validator: str) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class ResolvedGuide:
+    """What a servable slug resolves to, before the expensive half runs.
+
+    Split out of the handler so `routers/page.py` renders exactly what `/player/{slug}`
+    serves. The two routes differ only in their representation; the 404 rules, the
+    version preference and the validator are one implementation, because two copies of
+    "every refusal is the same refusal" is one copy that will drift.
+    """
+
+    guide: Guide
+    version: GuideVersion | None
+    validator: str
+    cache_control: str
+
+
+async def resolve_guide(db: AsyncSession, slug: str, *salt: object) -> ResolvedGuide:
+    """Find the guide this slug names, or raise the one 404 this service publishes.
+
+    `salt` is mixed into the validator so two representations of one guide -- the JSON
+    document and the HTML page -- cannot collide in a cache that was handed the same
+    `ETag` for different bodies.
+    """
+    guide = await GuideRepository(db).get_by_slug(slug)
+    if guide is None or guide.status not in SERVABLE_STATUSES:
+        # Raised before any header is set, so a refusal carries none of them: an
+        # ETag on a 404 would be an oracle the body deliberately is not, and a
+        # cached 404 on a printed address outlives the approval that would fix it.
+        raise HTTPException(status.HTTP_404_NOT_FOUND, NOT_FOUND_DETAIL)
+    version = await GuideVersionRepository(db).latest(guide.id)
+    if version is not None:
+        return ResolvedGuide(
+            guide=guide,
+            version=version,
+            validator=_etag("v", guide.id, version.version_number, version.published_at, *salt),
+            cache_control=PUBLISHED_CACHE_CONTROL,
+        )
+    # `updated_at` is stamped by `GuideRepository.set_status`, which the runner
+    # calls in the same transaction as every `replace` (D-017), so a D-007 re-run
+    # of SEGMENTED moves it. It is the one field on the guide row that does.
+    return ResolvedGuide(
+        guide=guide,
+        version=None,
+        validator=_etag("d", guide.id, guide.status.value, guide.updated_at, *salt),
+        cache_control=DRAFT_CACHE_CONTROL,
+    )
+
+
+async def document_for(
+    resolved: ResolvedGuide, db: AsyncSession, blobs: BlobStore
+) -> GuideDocument:
+    """The stored payload if there is one, else the document the live rows make."""
+    if resolved.version is not None:
+        return resolved.version.document
+    try:
+        return await assemble_document(resolved.guide, StageOutputRepository(db), blobs)
+    except DraftInvalid as exc:
+        # A drafted guide whose rows no longer assemble -- a D-019 cascade caught
+        # mid-rebuild, say. The same 404 and the same body as every other refusal,
+        # for the reason in the module docstring: a distinct answer here is an
+        # existence oracle. `DraftInvalid` is user-facing (D-021.3) and its message
+        # is still what `Guide.last_error` carries, so the diagnosis is not lost --
+        # it is on the status endpoint, which is not the public route.
+        raise HTTPException(status.HTTP_404_NOT_FOUND, NOT_FOUND_DETAIL) from exc
+
+
 @router.get(
     "/player/{slug}",
     response_model=GuideDocument,
@@ -128,38 +211,12 @@ async def read_player(
     """
     service = resources(request)
     async with db.begin():
-        guide = await GuideRepository(db).get_by_slug(slug)
-        if guide is None or guide.status not in SERVABLE_STATUSES:
-            # Raised before any header is set, so a refusal carries none of them: an
-            # ETag on a 404 would be an oracle the body deliberately is not, and a
-            # cached 404 on a printed address outlives the approval that would fix it.
-            raise HTTPException(status.HTTP_404_NOT_FOUND, NOT_FOUND_DETAIL)
-        version = await GuideVersionRepository(db).latest(guide.id)
-        if version is not None:
-            validator = _etag("v", guide.id, version.version_number, version.published_at)
-            cache_control = PUBLISHED_CACHE_CONTROL
-        else:
-            # `updated_at` is stamped by `GuideRepository.set_status`, which the runner
-            # calls in the same transaction as every `replace` (D-017), so a D-007 re-run
-            # of SEGMENTED moves it. It is the one field on the guide row that does.
-            validator = _etag("d", guide.id, guide.status.value, guide.updated_at)
-            cache_control = DRAFT_CACHE_CONTROL
-        if _is_fresh(request.headers.get("if-none-match"), validator):
+        resolved = await resolve_guide(db, slug)
+        if _is_fresh(request.headers.get("if-none-match"), resolved.validator):
             return Response(
                 status_code=status.HTTP_304_NOT_MODIFIED,
-                headers={"ETag": validator, "Cache-Control": cache_control},
+                headers={"ETag": resolved.validator, "Cache-Control": resolved.cache_control},
             )
-        response.headers["ETag"] = validator
-        response.headers["Cache-Control"] = cache_control
-        if version is not None:
-            return version.document
-        try:
-            return await assemble_document(guide, StageOutputRepository(db), service.blobs)
-        except DraftInvalid as exc:
-            # A drafted guide whose rows no longer assemble -- a D-019 cascade caught
-            # mid-rebuild, say. The same 404 and the same body as every other refusal,
-            # for the reason in the module docstring: a distinct answer here is an
-            # existence oracle. `DraftInvalid` is user-facing (D-021.3) and its message
-            # is still what `Guide.last_error` carries, so the diagnosis is not lost --
-            # it is on the status endpoint, which is not the public route.
-            raise HTTPException(status.HTTP_404_NOT_FOUND, NOT_FOUND_DETAIL) from exc
+        response.headers["ETag"] = resolved.validator
+        response.headers["Cache-Control"] = resolved.cache_control
+        return await document_for(resolved, db, service.blobs)
