@@ -2,11 +2,13 @@
 
 Turns flat-pack **PDF assembly manuals** into interactive, step-by-step guides you follow on your phone by scanning a QR code on the box.
 
-> **Status: Phase 0 — walking skeleton.** The pipeline runs end to end, but every stage is
-> deliberately naive. Layout analysis is a passthrough, segmentation assumes one page is one
-> step, and no vision model is involved yet. Instruction text is the literal placeholder
-> `[not yet enriched]`, because a skeleton that invents plausible prose is worse than one that
-> admits it has none. Real layout analysis lands in Phase 1, vision-model enrichment in Phase 2.
+> **Status: Phase 0 — walking skeleton, and it walks.** Upload a PDF, a worker drives it
+> through five pipeline stages, and a QR code opens the result on a phone. Every stage is
+> deliberately naive: layout analysis is a passthrough, segmentation assumes one page is one
+> step, and no vision model is involved. Steps carry **no** instruction text — the field is
+> `null` and the reader is told so, because a skeleton that invents plausible prose is worse
+> than one that admits it has none. Real layout analysis lands in Phase 1, vision-model
+> enrichment in Phase 2.
 
 ---
 
@@ -57,12 +59,24 @@ Requires Docker, [uv](https://docs.astral.sh/uv/), and Node 20+.
 ```bash
 cp .env.example .env         # then fill it in; no agent reads this file
 uv sync --all-packages       # install the Python workspace (pinned to 3.12)
-uv run poe dev               # start postgres, api, worker, web
+uv run poe dev               # start postgres, migrations, api, worker
+uv run poe demo              # seed a guide and write a QR code to scan
 uv run poe check             # lint, type-check, test
 ```
 
+`poe demo` draws an eight-page assembly manual, pushes it through the real API, waits for
+the worker to reach `DRAFTED`, and writes `data/demo/demo-qr.png`. **Scan that with a
+phone on the same network and you are looking at the whole pipeline's output.**
+
+One thing will catch you: a phone cannot resolve `localhost` — it resolves it to itself.
+Set `PLAYER_BASE_URL` to this machine's LAN address in `.env` and restart the API, or the
+QR code will be perfectly scannable and completely useless.
+
+- Player: <http://localhost:8000/g/{slug}>
 - API docs: <http://localhost:8000/docs>
-- Web: <http://localhost:3000>
+
+`poe dev` does **not** create `.env` and never will. Copying a template is a thing you do
+once, knowingly; a tool that does it for you is a tool that can also overwrite it.
 
 Run `uv run poe` to list every task. Tasks live in `pyproject.toml` rather than a
 Makefile, because `make` is not available on Windows and a task runner that only works
@@ -73,7 +87,9 @@ in CI is worse than none at all.
 ```
 packages/core/     Domain models, ports, adapters, pipeline, persistence
 apps/api/          FastAPI: upload, guide status, player read-API
-apps/web/          Next.js: review UI and the public mobile player
+apps/web/          Next.js: review UI and the public mobile player (Phase 0: the
+                   player ships from apps/api as server-rendered HTML instead -- see D-032)
+tools/             Scripts a human runs: the demo seeder
 worker/            Claims jobs from Postgres and runs pipeline stages
 eval/              Offline evaluation harness and committed baselines
 infra/             docker-compose and Dockerfiles
