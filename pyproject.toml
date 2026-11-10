@@ -99,6 +99,10 @@ files = [
     "apps/api/tests",
     "worker/tests",
     "conftest.py",
+    # `tools/` holds the demo seeder, which a human runs against a live stack. Type-check
+    # it for the same reason as `infra/`: a script that only ever runs by hand is the one
+    # nothing else will catch.
+    "tools",
     # `infra/worker_healthcheck.py` runs in production -- it is the worker container's
     # liveness probe. A script Docker executes every ten seconds is not a place for an
     # unchecked `AttributeError`, so it is type-checked like everything else.
@@ -214,6 +218,15 @@ sequence = [
     "dev-env",
     { cmd = "docker compose --env-file .env -f infra/docker-compose.yml up -d --build" },
 ]
+
+[tool.poe.tasks.demo]
+help = "Seed the running stack with a demo guide and write its QR code"
+# Insurance against the demo being a screenshot. It used to be a guide in a Docker volume
+# and a PNG in a temp directory: `docker compose down -v` killed it and left a QR code
+# pointing at nothing, with no written way to rebuild it. The PDF is drawn from
+# primitives at run time into `data/`, which is gitignored in full -- D-010 forbids a
+# copyrighted manual entering this repository, and a generator is not a manual.
+cmd = "python tools/seed_demo.py"
 
 [tool.poe.tasks.dev-down]
 help = "Stop the stack and keep its data"

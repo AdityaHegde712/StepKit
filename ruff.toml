@@ -28,6 +28,11 @@ ignore = [
 "**/tests/**" = ["T20", "A002"]
 # Entry points print to stdout; library code under the same package must not.
 "worker/stepkit_worker/__main__.py" = ["T20"]
+# `tools/` is entry points only -- scripts a human runs and reads the output of. Printing
+# the guide id and the path to the QR code is the whole point of the demo seeder, and a
+# script that wrote them to a logger instead would be hiding its result from the person
+# who typed the command.
+"tools/**" = ["T20"]
 
 [lint.isort]
 known-first-party = ["stepkit_core", "stepkit_api", "stepkit_worker"]
