@@ -86,8 +86,59 @@ docs/              Architecture decisions, lessons, bug log
 SQLite, so a green SQLite suite would be actively misleading about the part of the system most
 likely to be wrong. Integration tests spin up a throwaway container.
 
-**No hosted model calls in tests.** The test suite may only construct the fixture-replay client;
-CI fails if it ever reaches the network.
+**No hosted model calls in tests.** The test suite may only construct the fixture-replay
+client (D-005). This is held by a static guard rather than by watching the network:
+`tests/test_no_hosted_model_calls.py` fails if anything under the three shipped packages
+imports a hosted-inference SDK or spells a provider endpoint, and if `.env.example` stops
+selecting `fixture`. A static check covers every code path, not only the ones a given run
+executes.
+
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every push to `main` and on every pull request, in two
+jobs so that one failure never hides another:
+
+| Job | What it runs |
+| :--- | :--- |
+| `static` | `ruff check .`, `ruff format --check .`, `mypy` |
+| `test` | the whole pytest suite, with coverage over `packages/core/stepkit_core` and a 70% floor |
+
+Both install from `uv.lock` with `uv sync --frozen`, so CI never resolves a dependency set
+nobody has, and the interpreter comes from `.python-version` rather than from the workflow.
+
+`mypy` is invoked bare. Its `files` list lives in `pyproject.toml` and covers four source
+trees plus four test suites; naming a path on the command line would silently check less
+than the local run does.
+
+There is no Postgres service container. The suite starts its own throwaway Postgres
+through testcontainers, so a service container would be a second database nothing
+connects to. The image version is read out of `conftest.py` at run time, which keeps CI
+from becoming a third answer alongside `conftest.py` and `infra/docker-compose.yml`.
+
+No Node job yet: `apps/web/` does not exist until P0-13. The workflow says in one place
+exactly what goes there and what it needs, rather than carrying a step that passes
+because there is nothing to run.
+
+**No secrets.** No job reads one, and none is needed: tests use the fixture-replay VLM
+client, and `tests/test_no_hosted_model_calls.py` statically asserts that nothing shipping
+imports a hosted-inference SDK or names a provider endpoint.
+
+### Branch protection — enable this by hand
+
+Agents do not change repository settings. Set this once, under
+**Settings → Branches → Add branch ruleset** (or classic branch protection) for `main`:
+
+1. **Require a pull request before merging.** Approvals may stay at 0 for a solo project;
+   the point is that `main` is never written to directly.
+2. **Require status checks to pass**, and select both `Lint, format and types` and
+   `Tests and coverage`. Tick **Require branches to be up to date before merging**.
+3. **Block force pushes** to `main`, and **restrict deletions**.
+4. **Require conversation resolution before merging.**
+5. Leave **Allow bypass** empty, including for administrators — a protection with a
+   bypass for the only contributor protects nothing.
+
+Status checks appear in that picker only after the workflow has run at least once, so
+push the branch, let CI run, then configure.
 
 ## Data and licensing
 

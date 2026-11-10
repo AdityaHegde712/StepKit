@@ -1,0 +1,209 @@
+# StepKit CI (P0-15).
+#
+# Two jobs on purpose. `uv run poe check` is a *sequence* -- ruff check, ruff format
+# --check, mypy, pytest -- that aborts on the first failure, so running it as one CI step
+# means a formatting nit hides every test result behind it. Split, a pull request that is
+# both badly formatted and broken reports both facts in one run. The cost is a second
+# `uv sync` on a second runner, which the setup-uv cache makes cheap.
+#
+# Measured locally on 2026-11-10 (Windows host, Docker Desktop 28.3.2, warm uv and mypy
+# caches), running exactly the commands below:
+#   uv sync --frozen --all-packages    0 s   (already in sync; cold is the unknown)
+#   ruff check .                       0 s
+#   ruff format --check .              1 s
+#   mypy                               2 s   (warm .mypy_cache; cold is ~12 s)
+#   pytest + coverage                106 s   (2 skipped, rest passed; 98.50% on core)
+# A GitHub runner adds a cold `uv sync`, a `postgres:16.4-alpine` pull and slower CPU.
+# P0-15 AC2's 6-minute budget has real headroom, but this file has never executed on
+# GitHub, so that is a projection and not a measurement.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Least privilege. Nothing here writes to the repository, opens a pull request, publishes
+# a package or touches repository settings -- branch protection is the owner's manual
+# action, documented in README.md, and no workflow configures it.
+permissions:
+  contents: read
+
+# A new push to the same ref makes the previous run's result irrelevant. Cancelling it
+# keeps the free-tier minute budget honest (D-012: $0/month recurring).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Reproducible from the lockfile, never re-resolved. A CI run that re-resolves is
+  # testing a dependency set nobody has.
+  UV_FROZEN: "1"
+
+jobs:
+  static:
+    name: Lint, format and types
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv and restore its cache
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+        # No `python-version` input on purpose. D-004 pins 3.12.13 exactly in
+        # `.python-version`, and `uv sync` reads that file itself, downloading a managed
+        # CPython if the runner has no matching interpreter. Naming a version here would
+        # make CI a second answer to a question `.python-version` already answers, and
+        # the two would drift silently -- the toolchain equivalent of the
+        # conftest/compose Postgres pin that `tests/test_infra.py` exists to police.
+
+      - name: Sync the workspace from the lockfile
+        run: uv sync --frozen --all-packages
+
+      - name: ruff check
+        run: uv run ruff check .
+
+      - name: ruff format --check
+        run: uv run ruff format --check .
+
+      # `poe types` is a bare `mypy`, and that is deliberate: the `files` list in
+      # pyproject.toml covers packages/core, apps/api, worker, infra, conftest.py and
+      # four tests/ directories. Passing a path here (`mypy packages/core`, as AC1 words
+      # it) would silently narrow the check to a fraction of what is checked locally.
+      - name: mypy (file list from pyproject.toml, not the command line)
+        run: uv run mypy
+
+  test:
+    name: Tests and coverage
+    runs-on: ubuntu-latest
+    # ~106 s locally. Ten minutes is a regression tripwire with room for a cold runner,
+    # not the AC2 budget -- AC2's 6 minutes is read off the run summary, not enforced
+    # here, because a timeout that fires on a slow runner is a flake, not a gate.
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv and restore its cache
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+        # Same reasoning as the `static` job: the interpreter comes from
+        # `.python-version` via uv, never from this file.
+
+      - name: Sync the workspace from the lockfile
+        run: uv sync --frozen --all-packages
+
+      # There is deliberately NO `services: postgres:` block.
+      #
+      # The suite starts its own Postgres through testcontainers (root `conftest.py`:
+      # `postgres_container`, `migrated_database_factory`), creating a named database per
+      # suite on one shared container. A service container would be a second Postgres the
+      # tests never connect to, reachable only through a `DATABASE_URL` nothing reads --
+      # a green CI step that tests nothing, which is this project's single most-documented
+      # defect class. `ubuntu-latest` runners ship a working Docker daemon, so the
+      # fixtures work there unchanged. If Docker were missing the fixtures raise rather
+      # than skip, so the failure mode is loud.
+      #
+      # The image is read out of `conftest.py` instead of being written here. It is
+      # pinned and never `latest`, because SKIP LOCKED semantics and partial-index
+      # planning are version behaviour; `tests/test_infra.py` already asserts the compose
+      # file and `conftest.py` agree, and CI must not become a third answer.
+      - name: Pre-pull the Postgres image the suite pins
+        run: |
+          image="$(sed -n 's/^POSTGRES_IMAGE = "\(.*\)"$/\1/p' conftest.py)"
+          if [ -z "$image" ]; then echo "conftest.py no longer declares POSTGRES_IMAGE"; exit 1; fi
+          echo "Pinned by conftest.py: $image"
+          docker pull "$image"
+
+      # One job for the whole suite, integration tests included.
+      #
+      # Two modules need the Docker daemon for something other than Postgres:
+      # `tests/test_dockerignore_binding.py` runs a real `docker build` (it must -- a
+      # test that greps `.dockerignore` for a pattern proves somebody typed it, not that
+      # Docker binds it), and `tests/test_upload_availability.py` is timing-sensitive.
+      # Both are `integration`-marked. They stay in this job rather than getting one of
+      # their own because a second job pays another checkout, another `uv sync` and
+      # another image pull to buy margin the availability probe already has by
+      # construction: it patches its own floor rate, judges after a 0.25 s grace against
+      # millisecond-scale scheduling jitter, and bounds itself with a 15 s response
+      # deadline so deleting the code under test fails the test instead of hanging it.
+      # pytest runs serially here, so there is no concurrent test load to perturb it.
+      # Revisit if that probe ever flakes on a runner.
+      #
+      # `CI=true` is set by GitHub for every step. `tests/test_no_hosted_model_calls.py`
+      # (D-005, AC3) deliberately does not depend on it: it is a static guard over the
+      # source, so it holds for every code path rather than the ones a run happens to
+      # execute. See that module's docstring for what AC3's literal wording defers to
+      # Phase 2 and why.
+      #
+      # Coverage is scoped to packages/core/stepkit_core, narrower than
+      # `[tool.coverage.run] source` in pyproject.toml, because AC4 states the 70% floor
+      # on the core package alone. `--cov-fail-under` overrides `fail_under = 0` there.
+      - name: pytest with coverage over packages/core
+        run: |
+          uv run pytest \
+            --cov=packages/core/stepkit_core \
+            --cov-report=term-missing \
+            --cov-report=xml:coverage.xml \
+            --cov-fail-under=70
+
+      - name: Publish the coverage total to the run summary
+        if: always()
+        run: |
+          if [ ! -f coverage.xml ]; then exit 0; fi
+          rate="$(sed -n 's/.*line-rate="\([0-9.]*\)".*/\1/p' coverage.xml | head -n 1)"
+          percent="$(python -c "import sys; print(f'{float(sys.argv[1]) * 100:.2f}')" "$rate")"
+          {
+            echo "### Coverage, packages/core/stepkit_core"
+            echo
+            echo "**${percent}%** line coverage against a 70% floor (P0-15 AC4)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the coverage report as an artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-xml
+          path: coverage.xml
+          if-no-files-found: warn
+
+# ---------------------------------------------------------------------------
+# The Node job goes HERE, and it is absent on purpose.
+#
+# P0-15 AC1 names `npm run build` and `npm test`. There is no Node project in this
+# repository: `apps/web/` does not exist, P0-13 creates it, and `infra/web.Dockerfile`
+# is written-but-unbuilt for exactly that reason (D-028.7). A job that runs `npm test`
+# against nothing, or a `continue-on-error` stub, would be a green check proving nothing
+# -- the defect class this project has logged more than any other.
+#
+# P0-13 adds, as a third job named `web`, in this position:
+#
+#   web:
+#     name: Web build and tests
+#     runs-on: ubuntu-latest
+#     timeout-minutes: 6
+#     defaults:
+#       run:
+#         working-directory: apps/web
+#     steps:
+#       - uses: actions/checkout@v4
+#       - uses: actions/setup-node@v4
+#         with:
+#           node-version: 20                  # the README's stated floor
+#           cache: npm                        # AC2's Node dependency caching
+#           cache-dependency-path: apps/web/package-lock.json
+#       - run: npm ci                         # needs a COMMITTED package-lock.json
+#       - run: npm run build                  # needs output: "standalone" in next.config.ts
+#       - run: npm test
+#
+# and then deletes this comment. Until `apps/web/package-lock.json` is committed,
+# `npm ci` fails outright, which is the honest behaviour: no lockfile, no reproducible
+# install, no job.
+#
+# Still open and NOT decided here: `.github/dependabot.yml` versus `pip-audit` inside
+# `poe check` (HANDOFF.md section 7). The owner has not answered. P0-16 owns it.
+# ---------------------------------------------------------------------------
